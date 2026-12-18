@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -987,5 +988,362 @@ func TestRouteURLDefaultsAndOptions(t *testing.T) {
 	}
 	if _, err := url.Parse("http://" + DefaultAddr); err != nil {
 		t.Fatalf("DefaultAddr invalid: %v", err)
+	}
+}
+
+func writeRawRegistry(t *testing.T, store *registry.Store, lanes map[string]registry.Lane) {
+	t.Helper()
+	reg := registry.Registry{
+		Version: registry.SchemaVersion,
+		Lanes:   lanes,
+	}
+	raw, err := json.Marshal(reg)
+	if err != nil {
+		t.Fatalf("marshal registry: %v", err)
+	}
+	if err := os.WriteFile(store.Path(), raw, 0o600); err != nil {
+		t.Fatalf("write registry: %v", err)
+	}
+}
+
+func TestDuplicateHostLogsWarningAndSkipsSecondLane(t *testing.T) {
+	store := newTestStore(t)
+	wtA := t.TempDir()
+	wtB := t.TempDir()
+	writeRawRegistry(t, store, map[string]registry.Lane{
+		wtA: {
+			RepoRoot:     wtA,
+			RepoName:     "dup",
+			WorktreePath: wtA,
+			Branch:       "feat/first",
+			PortStart:    4200,
+			PortEnd:      4209,
+			URL:          "http://same.dup.localhost:4080",
+		},
+		wtB: {
+			RepoRoot:     wtB,
+			RepoName:     "dup",
+			WorktreePath: wtB,
+			Branch:       "feat/second",
+			PortStart:    4210,
+			PortEnd:      4219,
+			URL:          "http://SAME.DUP.LOCALHOST:4080",
+		},
+	})
+
+	var logBuf bytes.Buffer
+	srv := New(Options{Store: store, LogWriter: &logBuf})
+	routes, err := srv.Routes()
+	if err != nil {
+		t.Fatalf("Routes(): %v", err)
+	}
+	if len(routes) != 1 || routes[0].Port != 4200 {
+		t.Fatalf("Routes() = %+v, want single lane on port 4200", routes)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "duplicate host") || !strings.Contains(logs, "same.dup.localhost") || !strings.Contains(logs, "feat/second") {
+		t.Fatalf("expected duplicate-host warning in logs, got %q", logs)
+	}
+}
+
+func TestBareLocalhostHijackRejected(t *testing.T) {
+	store := newTestStore(t)
+	wt1 := t.TempDir()
+	wt2 := t.TempDir()
+	wt3 := t.TempDir()
+	wtValid := t.TempDir()
+	writeRawRegistry(t, store, map[string]registry.Lane{
+		wt1: {
+			RepoRoot:     wt1,
+			RepoName:     "bad",
+			WorktreePath: wt1,
+			Branch:       "hijack/localhost",
+			PortStart:    4300,
+			PortEnd:      4309,
+			URL:          "http://localhost:4080",
+		},
+		wt2: {
+			RepoRoot:     wt2,
+			RepoName:     "bad",
+			WorktreePath: wt2,
+			Branch:       "hijack/ipv4",
+			PortStart:    4310,
+			PortEnd:      4319,
+			URL:          "http://127.0.0.1:4080",
+		},
+		wt3: {
+			RepoRoot:     wt3,
+			RepoName:     "bad",
+			WorktreePath: wt3,
+			Branch:       "hijack/ipv6",
+			PortStart:    4320,
+			PortEnd:      4329,
+			URL:          "http://[::1]:4080",
+		},
+		wtValid: {
+			RepoRoot:     wtValid,
+			RepoName:     "good",
+			WorktreePath: wtValid,
+			Branch:       "feat/ok",
+			PortStart:    4330,
+			PortEnd:      4339,
+			URL:          "http://ok.good.localhost:4080",
+		},
+	})
+
+	var logBuf bytes.Buffer
+	srv, proxyAddr, _, _ := startProxyServer(t, Options{Store: store, LogWriter: &logBuf})
+	_, proxyPort, err := net.SplitHostPort(proxyAddr)
+	if err != nil {
+		t.Fatalf("split proxyAddr: %v", err)
+	}
+
+	routes, err := srv.Routes()
+	if err != nil {
+		t.Fatalf("Routes(): %v", err)
+	}
+	if len(routes) != 1 || routes[0].Host != "ok.good.localhost" {
+		t.Fatalf("Routes() = %+v, want only ok.good.localhost", routes)
+	}
+
+	for _, host := range []string{"localhost:" + proxyPort, "127.0.0.1:" + proxyPort, "[::1]:" + proxyPort} {
+		resp := doProxyRequest(t, proxyAddr, host, "/_treelane/routes", nil)
+		body := readBody(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("/_treelane/routes on %s status = %d (body=%q), want 200", host, resp.StatusCode, body)
+		}
+		var got []Route
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatalf("unmarshal routes on %s: %v (body=%q)", host, err, body)
+		}
+		if len(got) != 1 || got[0].Host != "ok.good.localhost" {
+			t.Fatalf("routes on %s = %+v, want only ok.good.localhost", host, got)
+		}
+
+		resp = doProxyRequest(t, proxyAddr, host, "/", nil)
+		body = readBody(t, resp)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(body, "ok.good.localhost") {
+			t.Fatalf("/ on %s status=%d body=%q, want index containing ok.good.localhost", host, resp.StatusCode, body)
+		}
+	}
+
+	logs := logBuf.String()
+	for _, want := range []string{"bare localhost", "hijack/localhost", "hijack/ipv4", "hijack/ipv6"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("expected %q in logs, got %q", want, logs)
+		}
+	}
+}
+
+func TestIPv6UpstreamFallback(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	// Ensure 127.0.0.1 on the same port actually refuses connections so we exercise the fallback.
+	if conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond); err == nil {
+		_ = conn.Close()
+		_ = ln.Close()
+		t.Skip("OS accepted IPv4 connection to tcp6 [::1] listener")
+	}
+
+	backend := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "ipv6-ok")
+		}),
+	}
+	go func() {
+		_ = backend.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = backend.Close()
+	})
+
+	store := newTestStore(t)
+	wt := t.TempDir()
+	writeRawRegistry(t, store, map[string]registry.Lane{
+		wt: {
+			RepoRoot:     wt,
+			RepoName:     "v6",
+			WorktreePath: wt,
+			Branch:       "feat/ipv6",
+			PortStart:    port,
+			PortEnd:      port,
+			URL:          "http://feat-ipv6.v6.localhost:4080",
+		},
+	})
+
+	_, proxyAddr, _, _ := startProxyServer(t, Options{Store: store})
+	resp := doProxyRequest(t, proxyAddr, "feat-ipv6.v6.localhost", "/", nil)
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusOK || body != "ipv6-ok" {
+		t.Fatalf("IPv6 fallback response: status=%d body=%q, want 200 ipv6-ok", resp.StatusCode, body)
+	}
+}
+
+func TestSameSizeRapidRegistryUpdateDetected(t *testing.T) {
+	store := newTestStore(t)
+	wt := t.TempDir()
+	makePayload := func(label string) []byte {
+		reg := registry.Registry{
+			Version: registry.SchemaVersion,
+			Lanes: map[string]registry.Lane{
+				wt: {
+					RepoRoot:     wt,
+					RepoName:     "hash",
+					WorktreePath: wt,
+					Branch:       "feat/" + label,
+					PortStart:    4400,
+					PortEnd:      4409,
+					URL:          "http://" + label + ".hash.localhost:4080",
+				},
+			},
+		}
+		raw, err := json.Marshal(reg)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return raw
+	}
+
+	rawA := makePayload("aaaa")
+	rawB := makePayload("bbbb")
+	if len(rawA) != len(rawB) {
+		t.Fatalf("payload lengths differ: %d vs %d", len(rawA), len(rawB))
+	}
+
+	if err := os.WriteFile(store.Path(), rawA, 0o600); err != nil {
+		t.Fatalf("write rawA: %v", err)
+	}
+	infoA, err := os.Stat(store.Path())
+	if err != nil {
+		t.Fatalf("stat rawA: %v", err)
+	}
+
+	srv := New(Options{Store: store})
+	routes, err := srv.Routes()
+	if err != nil {
+		t.Fatalf("initial Routes(): %v", err)
+	}
+	if len(routes) != 1 || routes[0].Host != "aaaa.hash.localhost" {
+		t.Fatalf("initial Routes() = %+v, want aaaa.hash.localhost", routes)
+	}
+
+	// Overwrite the same inode with identical byte length and preserved ModTime.
+	f, err := os.OpenFile(store.Path(), os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("open registry in place: %v", err)
+	}
+	if _, err := f.Write(rawB); err != nil {
+		_ = f.Close()
+		t.Fatalf("write rawB: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close rawB: %v", err)
+	}
+	if err := os.Chtimes(store.Path(), infoA.ModTime(), infoA.ModTime()); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	infoB, err := os.Stat(store.Path())
+	if err != nil {
+		t.Fatalf("stat rawB: %v", err)
+	}
+	if !os.SameFile(infoA, infoB) || infoA.Size() != infoB.Size() || !infoA.ModTime().Equal(infoB.ModTime()) {
+		t.Fatalf("expected identical inode, size, and mtime for test setup")
+	}
+
+	routes, err = srv.Routes()
+	if err != nil {
+		t.Fatalf("updated Routes(): %v", err)
+	}
+	if len(routes) != 1 || routes[0].Host != "bbbb.hash.localhost" {
+		t.Fatalf("updated Routes() = %+v, want bbbb.hash.localhost", routes)
+	}
+}
+
+func TestErrorHandlerIgnoresContextCanceled(t *testing.T) {
+	var logBuf bytes.Buffer
+	srv := New(Options{Store: newTestStore(t), LogWriter: &logBuf})
+	targetURL, err := url.Parse("http://127.0.0.1:4500")
+	if err != nil {
+		t.Fatalf("parse target: %v", err)
+	}
+	rp := srv.newReverseProxy(Route{
+		Host:   "cancel.app.localhost",
+		Port:   4500,
+		Branch: "feat/cancel",
+	}, targetURL)
+
+	for _, cancelErr := range []error{context.Canceled, fmt.Errorf("upstream read: %w", context.Canceled)} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://cancel.app.localhost/", nil)
+		rp.ErrorHandler(rec, req, cancelErr)
+		if rec.Body.Len() != 0 {
+			t.Fatalf("expected empty body for %v, got %q", cancelErr, rec.Body.String())
+		}
+		if rec.Flushed || rec.Code != http.StatusOK {
+			t.Fatalf("expected no status write for %v, got code=%d", cancelErr, rec.Code)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("expected no log output for %v, got %q", cancelErr, logBuf.String())
+		}
+	}
+
+	// Non-canceled error still logs and returns 502.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://cancel.app.localhost/", nil)
+	rp.ErrorHandler(rec, req, errors.New("connection reset"))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("non-canceled error status = %d, want 502", rec.Code)
+	}
+	if !strings.Contains(logBuf.String(), "cancel.app.localhost") {
+		t.Fatalf("expected non-canceled error to be logged, got %q", logBuf.String())
+	}
+}
+
+func TestDisplayURLIPv6AndExtractPortValidation(t *testing.T) {
+	srv := New(Options{Store: newTestStore(t), Addr: "127.0.0.1:4080"})
+	cases := []struct {
+		routeHost string
+		reqHost   string
+		port      int32
+		want      string
+	}{
+		{"::1", "localhost:80", 4080, "http://[::1]"},
+		{"::1", "localhost", 0, "http://[::1]"},
+		{"::1", "localhost:4080", 4080, "http://[::1]:4080"},
+		{"[::1]", "localhost:80", 0, "http://[::1]"},
+		{"[::1]", "localhost:4080", 0, "http://[::1]:4080"},
+		{"feat.app.localhost", "localhost:80", 4080, "http://feat.app.localhost"},
+		{"feat.app.localhost", "localhost:abc", 4080, "http://feat.app.localhost:4080"},
+	}
+	for _, tc := range cases {
+		srv.listenPort.Store(tc.port)
+		if got := srv.displayURL(tc.routeHost, tc.reqHost); got != tc.want {
+			t.Errorf("displayURL(%q, %q) [listenPort=%d] = %q, want %q", tc.routeHost, tc.reqHost, tc.port, got, tc.want)
+		}
+	}
+
+	portCases := []struct {
+		raw  string
+		want string
+	}{
+		{"localhost:4080", "4080"},
+		{"[::1]:80", "80"},
+		{"127.0.0.1:65535", "65535"},
+		{"localhost:0", ""},
+		{"localhost:65536", ""},
+		{"localhost:abc", ""},
+		{"localhost:+80", ""},
+		{"localhost:-1", ""},
+		{"localhost:", ""},
+		{"localhost", ""},
+	}
+	for _, tc := range portCases {
+		if got := extractPort(tc.raw); got != tc.want {
+			t.Errorf("extractPort(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }
