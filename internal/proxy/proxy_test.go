@@ -881,18 +881,39 @@ func TestConcurrentReloadAndRequestsRaceFree(t *testing.T) {
 		LogWriter: &logBuf,
 	})
 
-	wt := t.TempDir()
-	lane, err := store.Allocate(registry.AllocateRequest{
-		RepoRoot:     wt,
-		RepoName:     "race",
-		WorktreePath: wt,
-		Branch:       "feat/concurrent",
-	})
+	// Pick an ephemeral port outside the default 4100-5999 pool and close it immediately
+	// so parallel test packages (e.g. cmd/treelane's TestProxyEndToEnd on port 4100)
+	// cannot accidentally serve 200 OK on this intentionally dead upstream.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("Allocate: %v", err)
+		t.Fatalf("listen ephemeral dead port: %v", err)
 	}
-	// Intentionally leave lane backend closed so concurrent 502 error logging exercises LogWriter synchronization.
-	_ = lane
+	deadPort := deadLn.Addr().(*net.TCPAddr).Port
+	_ = deadLn.Close()
+
+	wt := t.TempDir()
+	reg := registry.Registry{
+		Version: registry.SchemaVersion,
+		Lanes: map[string]registry.Lane{
+			wt: {
+				RepoRoot:     wt,
+				RepoName:     "race",
+				WorktreePath: wt,
+				Branch:       "feat/concurrent",
+				Slug:         "feat-concurrent",
+				PortStart:    deadPort,
+				PortEnd:      deadPort,
+				URL:          "http://feat-concurrent.race.localhost:4080",
+			},
+		},
+	}
+	raw, err := json.Marshal(reg)
+	if err != nil {
+		t.Fatalf("marshal registry: %v", err)
+	}
+	if err := os.WriteFile(store.Path(), raw, 0o600); err != nil {
+		t.Fatalf("write registry: %v", err)
+	}
 
 	var wg sync.WaitGroup
 	tr := &http.Transport{}
