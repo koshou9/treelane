@@ -2,7 +2,19 @@
 
 package main
 
-import "os"
+import (
+	"os"
+	"os/exec"
+)
+
+func configureLockChild(_ *exec.Cmd) {}
+
+func forwardLockSignal(proc *os.Process, sig os.Signal) {
+	if proc == nil {
+		return
+	}
+	_ = proc.Signal(sig)
+}
 
 func signalExitCode(_ *os.ProcessState) int {
 	return 1

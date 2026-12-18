@@ -5,8 +5,24 @@ package main
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"syscall"
 )
+
+func configureLockChild(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+func forwardLockSignal(proc *os.Process, sig os.Signal) {
+	if proc == nil {
+		return
+	}
+	if s, ok := sig.(syscall.Signal); ok {
+		_ = syscall.Kill(-proc.Pid, s)
+		return
+	}
+	_ = proc.Signal(sig)
+}
 
 func signalExitCode(ps *os.ProcessState) int {
 	if ps == nil {

@@ -209,7 +209,7 @@ func syncLaneContext(ctx context.Context, opts syncOptions, stderr io.Writer) (s
 		return syncOutput{}, fmt.Errorf("%q is not a directory", worktreePath)
 	}
 
-	repoRoot, repoName, detectedBranch := detectGitMeta(worktreePath)
+	repoRoot, repoName, detectedBranch, linkedWT := detectGitMeta(worktreePath)
 	branch := strings.TrimSpace(opts.branch)
 	if branch == "" {
 		branch = detectedBranch
@@ -220,7 +220,6 @@ func syncLaneContext(ctx context.Context, opts syncOptions, stderr io.Writer) (s
 		stackInfo.Primary = "unknown"
 	}
 
-	linkedWT := repoRoot != worktreePath && isLinkedWorktree(worktreePath)
 	frameworks := stackInfo.Frameworks
 	sqliteFiles := stackInfo.SQLiteFiles
 	hasSQLite := stackInfo.HasSQLite
@@ -417,12 +416,12 @@ func runRelease(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 
 	store := registry.Open(*regPath)
-	lane, found, err := store.Get(worktreePath)
-	if err != nil {
-		fmt.Fprintf(stderr, "treelane release: %v\n", err)
-		return 1
-	}
 	if *dropDB {
+		lane, found, err := store.Get(worktreePath)
+		if err != nil {
+			fmt.Fprintf(stderr, "treelane release: %v\n", err)
+			return 1
+		}
 		if !found {
 			fmt.Fprintf(stderr, "treelane release: --drop-db requested, but no lane registered for %s\n", worktreePath)
 			return 1
@@ -440,12 +439,12 @@ func runRelease(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	removed, err := store.Release(worktreePath)
+	lane, removed, err := store.ReleaseIf(worktreePath, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "treelane release: %v\n", err)
 		return 1
 	}
-	if removed && found {
+	if removed {
 		cleanupChromeDirIfSafe(store, lane)
 	}
 
@@ -576,8 +575,13 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "treelane doctor: invalid path %q: %v\n", *dir, err)
 			return 1
 		}
-		if _, err := os.Stat(resolved); err != nil {
+		info, err := os.Stat(resolved)
+		if err != nil {
 			fmt.Fprintf(stderr, "treelane doctor: cannot access %q: %v\n", resolved, err)
+			return 1
+		}
+		if !info.IsDir() {
+			fmt.Fprintf(stderr, "treelane doctor: %q is not a directory\n", resolved)
 			return 1
 		}
 		repoRoot = resolved
@@ -685,7 +689,7 @@ func runHook(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	repoRoot, _, _ := detectGitMeta(targetPath)
+	repoRoot, _, _, _ := detectGitMeta(targetPath)
 	res, err := hooks.Install(repoRoot, host)
 	if err != nil {
 		fmt.Fprintf(stderr, "treelane hook: %v\n", err)
@@ -799,15 +803,11 @@ func runClaudeHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 				return err
 			}
 			store := registry.Open(*regPath)
-			lane, found, err := store.Get(canon)
+			lane, removed, err := store.ReleaseIf(canon, nil)
 			if err != nil {
 				return err
 			}
-			removed, err := store.Release(canon)
-			if err != nil {
-				return err
-			}
-			if removed && found {
+			if removed {
 				cleanupChromeDirIfSafe(store, lane)
 			}
 			return nil
@@ -825,6 +825,12 @@ func runClaudeHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 }
 
 func runLock(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runLockContext(ctx, args, stdin, stdout, stderr)
+}
+
+func runLockContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// Handle help before enforcing the '--' separator.
 	for _, a := range args {
 		if a == "--" {
@@ -864,8 +870,6 @@ func runLock(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
@@ -875,17 +879,21 @@ func runLock(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var childErr error
 
 	lockErr := store.WithNamedLockContext(ctx, resource, timeout, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		child := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 		child.Stdin = stdin
 		child.Stdout = stdout
 		child.Stderr = stderr
+		configureLockChild(child)
 		if err := child.Start(); err != nil {
 			childErr = err
 			return nil
 		}
 
-		// Forward OS signals to the child (best-effort) while always waiting
-		// for child.Wait() before releasing the lock.
+		// Forward OS signals to the child process group (best-effort) while
+		// always waiting for child.Wait() before releasing the lock.
 		done := make(chan struct{})
 		fwdDone := make(chan struct{})
 		go func() {
@@ -893,7 +901,7 @@ func runLock(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			for {
 				select {
 				case sig := <-sigCh:
-					_ = child.Process.Signal(sig)
+					forwardLockSignal(child.Process, sig)
 				case <-done:
 					return
 				}
@@ -901,6 +909,7 @@ func runLock(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}()
 
 		err := child.Wait()
+		signal.Stop(sigCh)
 		close(done)
 		<-fwdDone
 
@@ -1008,37 +1017,12 @@ func cleanupChromeDirIfSafe(store *registry.Store, lane registry.Lane) {
 	if laneHasLivePIDs(lane.PIDs) {
 		return
 	}
-	chromeDir, ok := fsutil.SafeChromeDir(store.StateDir(), lane.Slug)
-	if !ok {
-		return
-	}
-	if info, err := os.Lstat(chromeDir); err == nil && info.Mode().IsDir() && info.Mode()&os.ModeSymlink == 0 {
-		_ = os.RemoveAll(chromeDir)
-	}
+	_, _ = fsutil.RemoveSafeChromeDir(store.StateDir(), lane.Slug)
 }
 
-func isLinkedWorktree(worktreePath string) bool {
-	info, err := os.Lstat(filepath.Join(worktreePath, ".git"))
-	if err != nil || !info.Mode().IsRegular() {
-		return false
-	}
-	gitDir, err := gitRevParse(worktreePath, "--git-dir")
-	if err != nil || gitDir == "" {
-		return false
-	}
-	commonDir, err := gitRevParse(worktreePath, "--git-common-dir")
-	if err != nil || commonDir == "" {
-		return false
-	}
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(worktreePath, gitDir)
-	}
-	if !filepath.IsAbs(commonDir) {
-		commonDir = filepath.Join(worktreePath, commonDir)
-	}
-	canonGitDir, err1 := fsutil.CanonicalPath(gitDir)
-	canonCommonDir, err2 := fsutil.CanonicalPath(commonDir)
-	return err1 == nil && err2 == nil && canonGitDir != canonCommonDir
+func isRegularGitFile(dir string) bool {
+	info, err := os.Lstat(filepath.Join(dir, ".git"))
+	return err == nil && info.Mode().IsRegular()
 }
 
 func findBaseDBURL(worktreePath, repoRoot, envFile string) string {
@@ -1080,31 +1064,66 @@ func resolveEnvFile(worktreePath, envFile string) string {
 	return filepath.Join(worktreePath, envFile)
 }
 
-func detectGitMeta(worktreePath string) (repoRoot, repoName, branch string) {
+func detectGitMeta(worktreePath string) (repoRoot, repoName, branch string, linkedWT bool) {
 	repoRoot = worktreePath
 	branch = "main"
 
-	toplevel, errTop := gitRevParse(worktreePath, "--show-toplevel")
-	if errTop == nil && toplevel != "" {
-		if resolved, err := fsutil.CanonicalPath(toplevel); err == nil {
-			repoRoot = resolved
-		} else {
-			repoRoot = toplevel
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "-C", worktreePath, "rev-parse",
+		"--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir", "--abbrev-ref", "HEAD")
+	out, revErr := cmd.Output()
+
+	normalize := func(p string) string {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return ""
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(worktreePath, p)
+		}
+		if resolved, err := fsutil.CanonicalPath(p); err == nil {
+			return resolved
+		}
+		return filepath.Clean(p)
+	}
+
+	var toplevel, gitDir, commonDir string
+	if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
+		lines := strings.Split(trimmed, "\n")
+		if len(lines) >= 1 {
+			toplevel = normalize(lines[0])
+		}
+		if len(lines) >= 2 {
+			gitDir = normalize(lines[1])
+		}
+		if len(lines) >= 3 {
+			commonDir = normalize(lines[2])
+		}
+		if revErr == nil && len(lines) >= 4 {
+			if b := strings.TrimSpace(lines[3]); b != "" {
+				if b == "HEAD" {
+					if sha, err := gitRevParse(worktreePath, "--short", "HEAD"); err == nil && sha != "" {
+						branch = "detached-" + sha
+					}
+				} else {
+					branch = b
+				}
+			}
 		}
 	}
 
-	commonDir, errCommon := gitRevParse(worktreePath, "--git-common-dir")
-	if errCommon == nil && commonDir != "" {
-		if !filepath.IsAbs(commonDir) {
-			commonDir = filepath.Join(worktreePath, commonDir)
-		}
-		if resolved, err := fsutil.CanonicalPath(commonDir); err == nil {
-			commonDir = resolved
-		} else {
-			commonDir = filepath.Clean(commonDir)
-		}
+	if toplevel != "" {
+		repoRoot = toplevel
+	}
+	if commonDir != "" {
 		if filepath.Base(commonDir) == ".git" {
 			repoRoot = filepath.Dir(commonDir)
+		} else if mainWT := gitFirstWorktree(worktreePath); mainWT != "" && mainWT != commonDir {
+			repoRoot = mainWT
+		} else if gitDir != "" && gitDir == commonDir && toplevel != "" {
+			repoRoot = toplevel
 		} else {
 			repoRoot = commonDir
 		}
@@ -1116,17 +1135,33 @@ func detectGitMeta(worktreePath string) (repoRoot, repoName, branch string) {
 		repoName = registry.Slugify(filepath.Base(worktreePath))
 	}
 
-	if b, err := gitRevParse(worktreePath, "--abbrev-ref", "HEAD"); err == nil && b != "" {
-		if b == "HEAD" {
-			if sha, err := gitRevParse(worktreePath, "--short", "HEAD"); err == nil && sha != "" {
-				branch = "detached-" + sha
+	linkedWT = repoRoot != worktreePath && gitDir != "" && commonDir != "" && gitDir != commonDir && isRegularGitFile(worktreePath)
+	return repoRoot, repoName, branch, linkedWT
+}
+
+func gitFirstWorktree(dir string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "worktree", "list", "--porcelain")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if p, ok := strings.CutPrefix(line, "worktree "); ok {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				return ""
 			}
-		} else {
-			branch = b
+			if resolved, err := fsutil.CanonicalPath(p); err == nil {
+				return resolved
+			}
+			return filepath.Clean(p)
 		}
 	}
-
-	return repoRoot, repoName, branch
+	return ""
 }
 
 func gitRevParse(dir string, revArgs ...string) (string, error) {

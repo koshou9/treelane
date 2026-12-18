@@ -60,16 +60,20 @@ else
 	exit 1
 fi
 
-STAGE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/treelane-release.XXXXXX")
+mkdir -p -- "$OUT_DIR"
+OUT_ABS=$(CDPATH= cd -- "$OUT_DIR" && pwd)
+OUT_PARENT=$(dirname -- "$OUT_ABS")
+
+STAGE_ROOT=$(mktemp -d "${OUT_PARENT}/.treelane-release.XXXXXX")
 cleanup() {
-	rm -rf "$STAGE_ROOT"
+	rm -rf -- "$STAGE_ROOT"
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 STAGE_OUT="${STAGE_ROOT}/out"
-mkdir -p "$STAGE_OUT"
+mkdir -p -- "$STAGE_OUT"
 
 ARCHIVES_LIST="${STAGE_ROOT}/archives.txt"
 : > "$ARCHIVES_LIST"
@@ -87,7 +91,7 @@ for target in $TARGETS; do
 		bin_name="treelane.exe"
 	fi
 
-	mkdir -p "$stage_dir"
+	mkdir -p -- "$stage_dir"
 	GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
 		"$GO_BIN" build -trimpath -ldflags "$LDFLAGS" -o "${stage_dir}/${bin_name}" ./cmd/treelane
 	cp README.md LICENSE "${stage_dir}/"
@@ -136,9 +140,7 @@ LC_ALL=C sort "$ARCHIVES_LIST" > "$ARCHIVES_SORTED"
 	done < "$ARCHIVES_SORTED"
 ) > "${STAGE_OUT}/checksums.txt"
 
-mkdir -p "$OUT_DIR"
-OUT_ABS=$(CDPATH= cd -- "$OUT_DIR" && pwd)
-rm -f "${OUT_ABS}"/treelane_*.tar.gz "${OUT_ABS}"/treelane_*.zip "${OUT_ABS}/checksums.txt"
-mv "${STAGE_OUT}"/* "${OUT_ABS}/"
+rm -f -- "${OUT_ABS}"/treelane_*.tar.gz "${OUT_ABS}"/treelane_*.zip "${OUT_ABS}/checksums.txt"
+mv -- "${STAGE_OUT}"/* "${OUT_ABS}/"
 
 echo "Release ${VERSION} packaged in ${OUT_DIR}/ (checksums: ${OUT_DIR}/checksums.txt)"

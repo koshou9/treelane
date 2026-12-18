@@ -1253,11 +1253,22 @@ func TestDoctorFlagsAndFailureExit(t *testing.T) {
 		t.Fatalf("doctor --path nonexistent exit=%d, want 1 (stderr=%q)", code, stderr.String())
 	}
 
-	if !doctor.ProbeSupported() {
+	// --path pointing to a regular file -> exit 1
+	regularFile := filepath.Join(tmp, "not-a-dir.txt")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--path", regularFile, "--registry", regPath}, &stdout, &stderr); code != 1 {
+		t.Fatalf("doctor --path regular file exit=%d, want 1 (stderr=%q)", code, stderr.String())
+	}
+
+	if !doctor.ProbeSupported() || runtime.GOOS == "windows" {
 		return
 	}
 
-	// Repair failure: deleted worktree with a protected live PID (self) fails terminatePID.
+	// Verify failure via a non-removable chrome directory (read-only parent).
 	staleWT := filepath.Join(tmp, "deleted-wt")
 	if err := os.MkdirAll(staleWT, 0o755); err != nil {
 		t.Fatal(err)
@@ -1271,9 +1282,6 @@ func TestDoctorFlagsAndFailureExit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Note: doctor's defaultProbePID skips os.Getpid() and os.Getppid(), so use PID 1
-	// only via custom scenario — wait, defaultProbePID also skips pid <= 1!
-	// Verify failure via a non-removable chrome directory (read-only parent).
 	if os.Geteuid() == 0 {
 		t.Skip("chmod 0o500 cannot block root")
 	}
@@ -1470,5 +1478,127 @@ func TestParseHookAndLockArgsRejectEmptyValues(t *testing.T) {
 		if _, _, _, err := parseLockArgs(tc); err == nil {
 			t.Errorf("expected parseLockArgs(%v) to fail", tc)
 		}
+	}
+}
+
+func TestLockCanceledContextSkipsChild(t *testing.T) {
+	tmp := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.json")
+	marker := filepath.Join(tmp, "ran")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var stdout, stderr bytes.Buffer
+	code := runLockContext(ctx, []string{"canceled", "--timeout", "1s", "--registry", regPath, "--", "sh", "-c", "touch " + marker}, nil, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when context already canceled, got 0")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("expected child not executed when context canceled, err=%v", err)
+	}
+}
+
+func TestLockForwardsSIGTERMToProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group signal test skipped on windows")
+	}
+
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "treelane")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build treelane: %v\n%s", err, string(out))
+	}
+
+	regPath := filepath.Join(tmp, "registry.json")
+	grandchildFile := filepath.Join(tmp, "grandchild.pid")
+	script := `sleep 30 & gpid=$!; echo "$gpid" > "$1"; wait "$gpid"`
+	cmd := exec.Command(bin, "lock", "pgroup", "--timeout", "5s", "--registry", regPath, "--", "sh", "-c", script, "sh", grandchildFile)
+	var cmdOut, cmdErr bytes.Buffer
+	cmd.Stdout = &cmdOut
+	cmd.Stderr = &cmdErr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start lock holder: %v", err)
+	}
+
+	var gpid int
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if data, err := os.ReadFile(grandchildFile); err == nil {
+			s := strings.TrimSpace(string(data))
+			if s != "" {
+				if _, scanErr := fmt.Sscanf(s, "%d", &gpid); scanErr == nil && gpid > 0 {
+					break
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatalf("grandchild pid file never appeared (stderr=%q)", cmdErr.String())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Cleanup(func() {
+		if gpid > 0 {
+			if p, err := os.FindProcess(gpid); err == nil {
+				_ = p.Kill()
+			}
+		}
+	})
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	_ = cmd.Wait()
+
+	killDeadline := time.Now().Add(2 * time.Second)
+	for {
+		if !laneHasLivePIDs([]int{gpid}) {
+			return
+		}
+		if time.Now().After(killDeadline) {
+			t.Fatalf("expected grandchild pid %d terminated by process-group SIGTERM", gpid)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestSyncSeparateGitDirRepoRoot(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+
+	tmp := t.TempDir()
+	gitDir := filepath.Join(tmp, "gitdata")
+	workDir := filepath.Join(tmp, "my-separate-repo")
+	runTestGit(t, tmp, "init", "--separate-git-dir", gitDir, "-b", "main", workDir)
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, workDir, "add", ".")
+	runTestGit(t, workDir, "commit", "-m", "init")
+
+	regPath := filepath.Join(tmp, "reg.json")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sync", "--path", workDir, "--no-env", "--json", "--registry", regPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync separate-git-dir exit=%d stderr=%q", code, stderr.String())
+	}
+
+	var out syncOutput
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, stdout.String())
+	}
+	wantRoot, err := fsutil.CanonicalPath(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Lane.RepoRoot != wantRoot {
+		t.Errorf("repo_root = %q, want %q (gitDir=%q)", out.Lane.RepoRoot, wantRoot, gitDir)
+	}
+	if out.Lane.RepoName != "my-separate-repo" {
+		t.Errorf("repo_name = %q, want my-separate-repo", out.Lane.RepoName)
+	}
+	if out.Lane.Branch != "main" {
+		t.Errorf("branch = %q, want main", out.Lane.Branch)
 	}
 }
