@@ -420,20 +420,43 @@ func TestBadGateway502DeadUpstream(t *testing.T) {
 func TestSelfLoopGuard508(t *testing.T) {
 	store := newTestStore(t)
 	wt := t.TempDir()
-	lane, err := store.Allocate(registry.AllocateRequest{
-		RepoRoot:     wt,
-		RepoName:     "loop",
-		WorktreePath: wt,
-		Branch:       "feat/self",
-	})
+
+	// Pick an ephemeral free port to avoid colliding with parallel tests using port 4100.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("Allocate: %v", err)
+		t.Fatalf("allocate ephemeral port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	reg := registry.Registry{
+		Version: registry.SchemaVersion,
+		Lanes: map[string]registry.Lane{
+			wt: {
+				ID:           "loop-self",
+				RepoRoot:     wt,
+				RepoName:     "loop",
+				WorktreePath: wt,
+				Branch:       "feat/self",
+				Slug:         "feat-self",
+				PortStart:    port,
+				PortEnd:      port,
+				URL:          "http://feat-self.loop.localhost:4080",
+			},
+		},
+	}
+	data, err := json.Marshal(reg)
+	if err != nil {
+		t.Fatalf("marshal registry: %v", err)
+	}
+	if err := os.WriteFile(store.Path(), data, 0o600); err != nil {
+		t.Fatalf("write registry: %v", err)
 	}
 
 	// Bind the proxy directly to the lane's own PortStart to trigger 508 Loop Detected.
 	_, proxyAddr, _, _ := startProxyServer(t, Options{
 		Store: store,
-		Addr:  fmt.Sprintf("127.0.0.1:%d", lane.PortStart),
+		Addr:  fmt.Sprintf("127.0.0.1:%d", port),
 	})
 
 	resp := doProxyRequest(t, proxyAddr, "feat-self.loop.localhost", "/", nil)
@@ -441,7 +464,7 @@ func TestSelfLoopGuard508(t *testing.T) {
 	if resp.StatusCode != http.StatusLoopDetected {
 		t.Fatalf("self-loop status = %d, want 508 (body=%q)", resp.StatusCode, body)
 	}
-	if !strings.Contains(body, fmt.Sprintf("127.0.0.1:%d", lane.PortStart)) {
+	if !strings.Contains(body, fmt.Sprintf("127.0.0.1:%d", port)) {
 		t.Errorf("508 body %q should mention bound port", body)
 	}
 }

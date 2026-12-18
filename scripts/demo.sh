@@ -3,7 +3,12 @@ set -eu
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_BASE="$(mktemp -d "${TMPDIR:-/tmp}/tl.XXXXXX")"
-trap 'rm -rf "$TMP_BASE"' EXIT INT TERM
+cleanup() {
+  rm -rf "$TMP_BASE"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 if [ -n "${TREELANE_BIN:-}" ]; then
   BIN="$TREELANE_BIN"

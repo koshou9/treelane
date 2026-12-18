@@ -18,10 +18,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/koshou9/treelane/internal/doctor"
+	"github.com/koshou9/treelane/internal/fsutil"
 	"github.com/koshou9/treelane/internal/proxy"
 	"github.com/koshou9/treelane/internal/registry"
 )
@@ -709,7 +711,7 @@ func TestDoctorScanAndFix(t *testing.T) {
 	if err := os.WriteFile(staleLock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	staleLockCanon, err := canonicalPath(staleLock)
+	staleLockCanon, err := fsutil.CanonicalPath(staleLock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1075,5 +1077,398 @@ func TestProxyEndToEnd(t *testing.T) {
 	}
 	if stderr.Len() != 0 {
 		t.Fatalf("expected empty stderr on clean proxy run, got %q", stderr.String())
+	}
+}
+
+func TestLockSignalHoldAndExitCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX signal test skipped on windows")
+	}
+
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "treelane")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build treelane: %v\n%s", err, string(out))
+	}
+
+	regPath := filepath.Join(tmp, "registry.json")
+	readyFile := filepath.Join(tmp, "ready")
+	logFile := filepath.Join(tmp, "events.log")
+
+	// Child catches TERM, waits before exiting, and records both events.
+	script := `trap 'echo got-term >> "$2"; sleep 0.3; echo exiting >> "$2"; exit 0' TERM; touch "$1"; i=0; while [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done`
+	cmd := exec.Command(bin, "lock", "deploy", "--timeout", "5s", "--registry", regPath, "--", "sh", "-c", script, "sh", readyFile, logFile)
+	var cmdOut, cmdErr bytes.Buffer
+	cmd.Stdout = &cmdOut
+	cmd.Stderr = &cmdErr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start lock holder: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatalf("child never became ready (stderr=%q)", cmdErr.String())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	// Give the signal a brief moment to propagate to child while child sleeps 300ms.
+	time.Sleep(50 * time.Millisecond)
+
+	// Contender MUST fail to acquire lock while child is still draining.
+	var contOut, contErr bytes.Buffer
+	contCode := run([]string{"lock", "deploy", "--timeout", "50ms", "--registry", regPath, "--", "echo", "stolen"}, &contOut, &contErr)
+	if contCode == 0 {
+		t.Fatalf("contender acquired lock while child was still running after SIGTERM")
+	}
+	if contOut.Len() != 0 {
+		t.Fatalf("contender ran command prematurely: %q", contOut.String())
+	}
+
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("lock holder exited with error: %v (stderr=%q)", err, cmdErr.String())
+	}
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read events log: %v", err)
+	}
+	logText := string(logBytes)
+	if !strings.Contains(logText, "got-term") || !strings.Contains(logText, "exiting") {
+		t.Fatalf("expected child to receive SIGTERM and finish gracefully, got log=%q", logText)
+	}
+
+	// Lock should be released once child exited.
+	contOut.Reset()
+	contErr.Reset()
+	if code := run([]string{"lock", "deploy", "--timeout", "1s", "--registry", regPath, "--", "echo", "ok"}, &contOut, &contErr); code != 0 {
+		t.Fatalf("post-exit lock acquire failed: exit=%d stderr=%q", code, contErr.String())
+	}
+
+	// Signal-killed child propagates 128 + signal (SIGKILL=9 -> 137).
+	var sigOut, sigErr bytes.Buffer
+	sigCode := run([]string{"lock", "sigkill-test", "--timeout", "2s", "--registry", regPath, "--", "sh", "-c", "kill -9 $$"}, &sigOut, &sigErr)
+	if sigCode != 128+int(syscall.SIGKILL) {
+		t.Fatalf("expected exit code %d for SIGKILL child, got %d (stderr=%q)", 128+int(syscall.SIGKILL), sigCode, sigErr.String())
+	}
+}
+
+func TestSyncMonorepoSubdirDoesNotIsolate(t *testing.T) {
+	tmp := t.TempDir()
+	mainRepo := filepath.Join(tmp, "mono")
+	initTestGitRepo(t, mainRepo)
+
+	sub := filepath.Join(mainRepo, "apps", "web")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "package.json"), []byte(`{"name":"web"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(mainRepo, "node_modules", "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "node_modules", "pkg", "index.js"), []byte("module.exports=1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(mainRepo, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "data", "app.db"), []byte("sqlite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	regPath := filepath.Join(tmp, "state", "registry.json")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sync", "--path", sub, "--deps", "auto", "--no-env", "--json", "--registry", regPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync subdir exit=%d stderr=%q", code, stderr.String())
+	}
+	var out syncOutput
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, stdout.String())
+	}
+	if len(out.Deps) != 0 {
+		t.Fatalf("expected no deps synced for monorepo subdir, got %+v", out.Deps)
+	}
+	if len(out.SQLite) != 0 {
+		t.Fatalf("expected no sqlite copied for monorepo subdir, got %+v", out.SQLite)
+	}
+	if _, err := os.Stat(filepath.Join(sub, "node_modules")); !os.IsNotExist(err) {
+		t.Fatalf("expected node_modules not cloned into monorepo subdir")
+	}
+	if _, err := os.Stat(filepath.Join(sub, "data", "app.db")); !os.IsNotExist(err) {
+		t.Fatalf("expected sqlite not copied into monorepo subdir")
+	}
+}
+
+func TestSyncInvalidDepsDoesNotMutateRegistry(t *testing.T) {
+	tmp := t.TempDir()
+	wt := filepath.Join(tmp, "wt")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regPath := filepath.Join(tmp, "state", "registry.json")
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sync", "--path", wt, "--deps", "invalid", "--registry", regPath}, &stdout, &stderr); code != 2 {
+		t.Fatalf("sync --deps invalid exit=%d, want 2 (stderr=%q)", code, stderr.String())
+	}
+	if _, err := os.Stat(regPath); !os.IsNotExist(err) {
+		t.Fatalf("expected registry not created on invalid --deps, err=%v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	createIn := strings.NewReader(fmt.Sprintf(`{"name":"hook-bad","cwd":%q}`, wt))
+	if code := runWithStdin([]string{"claude-hook", "create", "--deps", "invalid", "--registry", regPath}, createIn, &stdout, &stderr); code != 2 {
+		t.Fatalf("claude-hook create --deps invalid exit=%d, want 2 (stderr=%q)", code, stderr.String())
+	}
+	if _, err := os.Stat(regPath); !os.IsNotExist(err) {
+		t.Fatalf("expected registry not created on claude-hook invalid --deps, err=%v", err)
+	}
+}
+
+func TestDoctorFlagsAndFailureExit(t *testing.T) {
+	tmp := t.TempDir()
+	regPath := filepath.Join(tmp, "state", "registry.json")
+
+	// --kill-orphans without --fix -> exit 2
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"doctor", "--kill-orphans", "--registry", regPath}, &stdout, &stderr); code != 2 {
+		t.Fatalf("doctor --kill-orphans exit=%d, want 2 (stderr=%q)", code, stderr.String())
+	}
+
+	// --path pointing to nonexistent dir -> exit 1
+	stdout.Reset()
+	stderr.Reset()
+	missing := filepath.Join(tmp, "does-not-exist")
+	if code := run([]string{"doctor", "--path", missing, "--registry", regPath}, &stdout, &stderr); code != 1 {
+		t.Fatalf("doctor --path nonexistent exit=%d, want 1 (stderr=%q)", code, stderr.String())
+	}
+
+	if !doctor.ProbeSupported() {
+		return
+	}
+
+	// Repair failure: deleted worktree with a protected live PID (self) fails terminatePID.
+	staleWT := filepath.Join(tmp, "deleted-wt")
+	if err := os.MkdirAll(staleWT, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := registry.Open(regPath)
+	if _, err := store.Allocate(registry.AllocateRequest{
+		RepoRoot:     staleWT,
+		RepoName:     "docfail",
+		WorktreePath: staleWT,
+		Branch:       "feat/fail",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Note: doctor's defaultProbePID skips os.Getpid() and os.Getppid(), so use PID 1
+	// only via custom scenario — wait, defaultProbePID also skips pid <= 1!
+	// Verify failure via a non-removable chrome directory (read-only parent).
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0o500 cannot block root")
+	}
+	lane, found, err := store.Get(staleWT)
+	if err != nil || !found {
+		t.Fatalf("expected lane registered: found=%v err=%v", found, err)
+	}
+	chromeBase := filepath.Join(store.StateDir(), "chrome")
+	chromeDir := filepath.Join(chromeBase, lane.Slug)
+	innerFile := filepath.Join(chromeDir, "locked")
+	if err := os.MkdirAll(chromeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(innerFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(chromeDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(chromeDir, 0o700)
+	})
+	if err := os.RemoveAll(staleWT); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code := run([]string{"doctor", "--fix", "--json", "--registry", regPath}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("doctor --fix with failed chrome cleanup exit=%d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	var rep doctor.Report
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("invalid doctor json: %v\n%s", err, stdout.String())
+	}
+	if rep.Failed == 0 {
+		t.Fatalf("expected Failed > 0 in doctor report, got %+v", rep)
+	}
+}
+
+func TestReleaseCleansSafeChromeDir(t *testing.T) {
+	tmp := t.TempDir()
+	regPath := filepath.Join(tmp, "state", "registry.json")
+	store := registry.Open(regPath)
+
+	// 1. Safe directory with no live PIDs is removed on release.
+	wt1 := filepath.Join(tmp, "wt-clean")
+	if err := os.MkdirAll(wt1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"sync", "--path", wt1, "--branch", "feat/clean", "--no-env", "--json", "--registry", regPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync wt1 exit=%d stderr=%q", code, stderr.String())
+	}
+	var out1 syncOutput
+	if err := json.Unmarshal(stdout.Bytes(), &out1); err != nil {
+		t.Fatal(err)
+	}
+	chromeDir1 := filepath.Join(store.StateDir(), "chrome", out1.Lane.Slug)
+	if err := os.MkdirAll(chromeDir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chromeDir1, "cookie"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"release", "--path", wt1, "--registry", regPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("release wt1 exit=%d stderr=%q", code, stderr.String())
+	}
+	if _, err := os.Stat(chromeDir1); !os.IsNotExist(err) {
+		t.Fatalf("expected chromeDir1 removed on release, err=%v", err)
+	}
+
+	// 2. Lane with a live PID keeps its chrome dir.
+	wt2 := filepath.Join(tmp, "wt-live")
+	if err := os.MkdirAll(wt2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"sync", "--path", wt2, "--branch", "feat/live", "--no-env", "--json", "--registry", regPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("sync wt2 exit=%d stderr=%q", code, stderr.String())
+	}
+	var out2 syncOutput
+	if err := json.Unmarshal(stdout.Bytes(), &out2); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdatePIDs(wt2, []int{os.Getpid()}); err != nil {
+		t.Fatal(err)
+	}
+	chromeDir2 := filepath.Join(store.StateDir(), "chrome", out2.Lane.Slug)
+	if err := os.MkdirAll(chromeDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"release", "--path", wt2, "--registry", regPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("release wt2 exit=%d stderr=%q", code, stderr.String())
+	}
+	if _, err := os.Stat(chromeDir2); err != nil {
+		t.Fatalf("expected chromeDir2 preserved while PID live, err=%v", err)
+	}
+
+	// 3. Symlinked chrome dir is NOT followed or removed.
+	if runtime.GOOS != "windows" {
+		wt3 := filepath.Join(tmp, "wt-sym")
+		if err := os.MkdirAll(wt3, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(tmp, "outside-target")
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"sync", "--path", wt3, "--branch", "feat/sym", "--no-env", "--json", "--registry", regPath}, &stdout, &stderr); code != 0 {
+			t.Fatalf("sync wt3 exit=%d stderr=%q", code, stderr.String())
+		}
+		var out3 syncOutput
+		if err := json.Unmarshal(stdout.Bytes(), &out3); err != nil {
+			t.Fatal(err)
+		}
+		chromeDir3 := filepath.Join(store.StateDir(), "chrome", out3.Lane.Slug)
+		if err := os.MkdirAll(filepath.Dir(chromeDir3), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, chromeDir3); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"release", "--path", wt3, "--registry", regPath}, &stdout, &stderr); code != 0 {
+			t.Fatalf("release wt3 exit=%d stderr=%q", code, stderr.String())
+		}
+		if _, err := os.Lstat(chromeDir3); err != nil {
+			t.Fatalf("expected symlink untouched, err=%v", err)
+		}
+		if _, err := os.Stat(outside); err != nil {
+			t.Fatalf("expected symlink target untouched, err=%v", err)
+		}
+	}
+}
+
+func TestHookInstallRejectsInvalidPathAndBareRepo(t *testing.T) {
+	tmp := t.TempDir()
+	missing := filepath.Join(tmp, "missing-dir")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"hook", "claude", "--install", "--path", missing}, &stdout, &stderr); code != 1 {
+		t.Fatalf("hook --install missing path exit=%d, want 1 (stderr=%q)", code, stderr.String())
+	}
+
+	regularFile := filepath.Join(tmp, "file.txt")
+	if err := os.WriteFile(regularFile, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"hook", "claude", "--install", "--path", regularFile}, &stdout, &stderr); code != 1 {
+		t.Fatalf("hook --install file path exit=%d, want 1 (stderr=%q)", code, stderr.String())
+	}
+
+	if _, err := exec.LookPath("git"); err == nil {
+		bareRepo := filepath.Join(tmp, "bare.git")
+		runTestGit(t, tmp, "init", "--bare", bareRepo)
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"hook", "claude", "--install", "--path", bareRepo}, &stdout, &stderr); code != 1 {
+			t.Fatalf("hook --install bare repo exit=%d, want 1 (stderr=%q)", code, stderr.String())
+		}
+	}
+}
+
+func TestParseHookAndLockArgsRejectEmptyValues(t *testing.T) {
+	for _, tc := range [][]string{
+		{"claude", "--install", "--path="},
+		{"claude", "--install", "-path="},
+		{"claude", "--install", "--path", ""},
+		{"claude", "--install", "--path", "   "},
+	} {
+		if _, _, _, err := parseHookArgs(tc); err == nil {
+			t.Errorf("expected parseHookArgs(%v) to fail", tc)
+		}
+	}
+	for _, tc := range [][]string{
+		{"deploy", "--registry="},
+		{"deploy", "-registry="},
+		{"deploy", "--registry", ""},
+		{"deploy", "--registry", "   "},
+		{"deploy", "--timeout="},
+		{"deploy", "--timeout", ""},
+	} {
+		if _, _, _, err := parseLockArgs(tc); err == nil {
+			t.Errorf("expected parseLockArgs(%v) to fail", tc)
+		}
 	}
 }

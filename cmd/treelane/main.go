@@ -19,6 +19,7 @@ import (
 
 	"github.com/koshou9/treelane/internal/doctor"
 	"github.com/koshou9/treelane/internal/envmerge"
+	"github.com/koshou9/treelane/internal/fsutil"
 	"github.com/koshou9/treelane/internal/hooks"
 	"github.com/koshou9/treelane/internal/isolate"
 	"github.com/koshou9/treelane/internal/proxy"
@@ -141,8 +142,15 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "treelane sync: --port-width must be positive (got %d)\n", *portWidth)
 		return 2
 	}
+	if err := isolate.ValidateDepMode(*depsMode); err != nil {
+		fmt.Fprintf(stderr, "treelane sync: %v\n", err)
+		return 2
+	}
 
-	out, err := syncLane(syncOptions{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	out, err := syncLaneContext(ctx, syncOptions{
 		dir:       *dir,
 		branch:    *branchFlag,
 		envFile:   *envFile,
@@ -186,10 +194,10 @@ func runSync(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// syncLane runs allocation, isolation, env merging, and optional DB provisioning,
+// syncLaneContext runs allocation, isolation, env merging, and optional DB provisioning,
 // routing all diagnostic messages to stderr only.
-func syncLane(opts syncOptions, stderr io.Writer) (syncOutput, error) {
-	worktreePath, err := canonicalPath(opts.dir)
+func syncLaneContext(ctx context.Context, opts syncOptions, stderr io.Writer) (syncOutput, error) {
+	worktreePath, err := fsutil.CanonicalPath(opts.dir)
 	if err != nil {
 		return syncOutput{}, fmt.Errorf("invalid path %q: %w", opts.dir, err)
 	}
@@ -212,10 +220,11 @@ func syncLane(opts syncOptions, stderr io.Writer) (syncOutput, error) {
 		stackInfo.Primary = "unknown"
 	}
 
+	linkedWT := repoRoot != worktreePath && isLinkedWorktree(worktreePath)
 	frameworks := stackInfo.Frameworks
 	sqliteFiles := stackInfo.SQLiteFiles
 	hasSQLite := stackInfo.HasSQLite
-	if repoRoot != worktreePath {
+	if linkedWT {
 		// Untracked deps/SQLite files live in the main repo before isolation runs.
 		mainStack := envmerge.Detect(repoRoot)
 		frameworks = mergeUniqueStrings(frameworks, mainStack.Frameworks)
@@ -241,8 +250,8 @@ func syncLane(opts syncOptions, stderr io.Writer) (syncOutput, error) {
 		Stack: stackInfo,
 	}
 
-	if repoRoot != worktreePath {
-		depsRes, err := isolate.SyncDeps(repoRoot, worktreePath, opts.depsMode, frameworks)
+	if linkedWT {
+		depsRes, err := isolate.SyncDepsContext(ctx, repoRoot, worktreePath, opts.depsMode, frameworks)
 		if err != nil {
 			return syncOutput{}, fmt.Errorf("sync deps: %w", err)
 		}
@@ -256,8 +265,8 @@ func syncLane(opts syncOptions, stderr io.Writer) (syncOutput, error) {
 		}
 	}
 
-	if repoRoot != worktreePath && !opts.noSQLite && hasSQLite {
-		sqliteRes, err := isolate.IsolateSQLite(repoRoot, worktreePath, sqliteFiles)
+	if linkedWT && !opts.noSQLite && hasSQLite {
+		sqliteRes, err := isolate.IsolateSQLiteContext(ctx, repoRoot, worktreePath, sqliteFiles)
 		if err != nil {
 			return syncOutput{}, fmt.Errorf("isolate sqlite: %w", err)
 		}
@@ -302,9 +311,9 @@ func syncLane(opts syncOptions, stderr io.Writer) (syncOutput, error) {
 		if baseDBURL == "" {
 			return syncOutput{}, errors.New("--create-db requires DATABASE_URL outside the treelane block")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		dbCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if err := isolate.ProvisionDB(ctx, baseDBURL, lane.DBName); err != nil {
+		if err := isolate.ProvisionDB(dbCtx, baseDBURL, lane.DBName); err != nil {
 			return syncOutput{}, fmt.Errorf("create db: %w", err)
 		}
 	}
@@ -398,19 +407,22 @@ func runRelease(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	worktreePath, err := canonicalPath(*dir)
+	worktreePath, err := fsutil.CanonicalPath(*dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "treelane release: invalid path %q: %v\n", *dir, err)
 		return 1
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	store := registry.Open(*regPath)
+	lane, found, err := store.Get(worktreePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "treelane release: %v\n", err)
+		return 1
+	}
 	if *dropDB {
-		lane, found, err := store.Get(worktreePath)
-		if err != nil {
-			fmt.Fprintf(stderr, "treelane release: %v\n", err)
-			return 1
-		}
 		if !found {
 			fmt.Fprintf(stderr, "treelane release: --drop-db requested, but no lane registered for %s\n", worktreePath)
 			return 1
@@ -420,9 +432,9 @@ func runRelease(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "treelane release: --drop-db requires DATABASE_URL outside the treelane block")
 			return 1
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		dbCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if err := isolate.DropDB(ctx, baseDBURL, lane.DBName); err != nil {
+		if err := isolate.DropDB(dbCtx, baseDBURL, lane.DBName); err != nil {
 			fmt.Fprintf(stderr, "treelane release: drop db: %v\n", err)
 			return 1
 		}
@@ -432,6 +444,9 @@ func runRelease(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "treelane release: %v\n", err)
 		return 1
+	}
+	if removed && found {
+		cleanupChromeDirIfSafe(store, lane)
 	}
 
 	var envPath string
@@ -545,12 +560,24 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "treelane doctor: --stale-age must be positive (got %s)\n", *staleAge)
 		return 2
 	}
+	if *killOrphans && !*fix {
+		fmt.Fprintln(stderr, "treelane doctor: --kill-orphans requires --fix")
+		return 2
+	}
+	if *fix && *killOrphans && !doctor.ProbeSupported() {
+		fmt.Fprintln(stderr, "treelane doctor: --kill-orphans is not supported on this platform")
+		return 1
+	}
 
 	var repoRoot string
 	if strings.TrimSpace(*dir) != "" {
-		resolved, err := canonicalPath(*dir)
+		resolved, err := fsutil.CanonicalPath(*dir)
 		if err != nil {
 			fmt.Fprintf(stderr, "treelane doctor: invalid path %q: %v\n", *dir, err)
+			return 1
+		}
+		if _, err := os.Stat(resolved); err != nil {
+			fmt.Fprintf(stderr, "treelane doctor: cannot access %q: %v\n", resolved, err)
 			return 1
 		}
 		repoRoot = resolved
@@ -576,6 +603,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "treelane doctor: encode json: %v\n", err)
 			return 1
 		}
+		if *fix && report.Failed > 0 {
+			return 1
+		}
 		return 0
 	}
 
@@ -599,6 +629,10 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 	if *fix {
 		fmt.Fprintf(stdout, "\nFixed %d issue(s).\n", report.Fixed)
+		if report.Failed > 0 {
+			fmt.Fprintf(stderr, "treelane doctor: %d fix(es) failed\n", report.Failed)
+			return 1
+		}
 	}
 	return 0
 }
@@ -631,10 +665,25 @@ func runHook(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	targetPath, err := canonicalPath(dir)
+	targetPath, err := fsutil.CanonicalPath(dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "treelane hook: invalid path %q: %v\n", dir, err)
 		return 1
+	}
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "treelane hook: cannot access %q: %v\n", targetPath, err)
+		return 1
+	}
+	if !info.IsDir() {
+		fmt.Fprintf(stderr, "treelane hook: %q is not a directory\n", targetPath)
+		return 1
+	}
+	if strings.ToLower(strings.TrimSpace(host)) != "generic" {
+		if isBare, err := gitRevParse(targetPath, "--is-bare-repository"); err == nil && isBare == "true" {
+			fmt.Fprintf(stderr, "treelane hook: cannot install %s hook in bare repository %q\n", host, targetPath)
+			return 1
+		}
 	}
 	repoRoot, _, _ := detectGitMeta(targetPath)
 	res, err := hooks.Install(repoRoot, host)
@@ -659,25 +708,25 @@ func parseHookArgs(args []string) (host string, install bool, dir string, err er
 	dir = "."
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		switch {
-		case a == "--install" || a == "-install":
+		if a == "--install" || a == "-install" {
 			install = true
-		case a == "--path" || a == "-path":
-			if i+1 >= len(args) {
-				return "", false, "", fmt.Errorf("flag %s requires a directory value", a)
-			}
-			i++
-			dir = args[i]
-		case strings.HasPrefix(a, "--path=") || strings.HasPrefix(a, "-path="):
-			dir = a[strings.IndexByte(a, '=')+1:]
-		case strings.HasPrefix(a, "-"):
-			return "", false, "", fmt.Errorf("unknown flag %q", a)
-		default:
-			if host != "" {
-				return "", false, "", fmt.Errorf("unexpected extra argument %q", a)
-			}
-			host = a
+			continue
 		}
+		if val, consumed, matched, ferr := parseFlagValue(args, i, "path"); matched {
+			if ferr != nil {
+				return "", false, "", ferr
+			}
+			dir = val
+			i += consumed
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return "", false, "", fmt.Errorf("unknown flag %q", a)
+		}
+		if host != "" {
+			return "", false, "", fmt.Errorf("unexpected extra argument %q", a)
+		}
+		host = a
 	}
 	if strings.TrimSpace(host) == "" {
 		return "", false, "", errors.New("missing host name")
@@ -717,8 +766,14 @@ func runClaudeHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 
 	switch sub {
 	case "create":
+		if err := isolate.ValidateDepMode(*depsMode); err != nil {
+			fmt.Fprintf(stderr, "treelane claude-hook create: %v\n", err)
+			return 2
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
 		wtPath, err := hooks.ClaudeCreate(stdin, stderr, func(worktreePath, branch string) error {
-			_, syncErr := syncLane(syncOptions{
+			_, syncErr := syncLaneContext(ctx, syncOptions{
 				dir:       worktreePath,
 				branch:    branch,
 				envFile:   *envFile,
@@ -739,12 +794,23 @@ func runClaudeHook(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 
 	case "remove":
 		err := hooks.ClaudeRemove(stdin, stderr, func(worktreePath string) error {
-			canon, err := canonicalPath(worktreePath)
+			canon, err := fsutil.CanonicalPath(worktreePath)
 			if err != nil {
 				return err
 			}
-			_, err = registry.Open(*regPath).Release(canon)
-			return err
+			store := registry.Open(*regPath)
+			lane, found, err := store.Get(canon)
+			if err != nil {
+				return err
+			}
+			removed, err := store.Release(canon)
+			if err != nil {
+				return err
+			}
+			if removed && found {
+				cleanupChromeDirIfSafe(store, lane)
+			}
+			return nil
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "treelane claude-hook remove: %v\n", err)
@@ -798,21 +864,52 @@ func runLock(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	store := registry.Open(regPath)
 	var childExitCode int
 	var childErr error
 
-	lockErr := store.WithNamedLock(resource, timeout, func() error {
+	lockErr := store.WithNamedLockContext(ctx, resource, timeout, func() error {
 		child := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 		child.Stdin = stdin
 		child.Stdout = stdout
 		child.Stderr = stderr
-		if err := child.Run(); err != nil {
+		if err := child.Start(); err != nil {
+			childErr = err
+			return nil
+		}
+
+		// Forward OS signals to the child (best-effort) while always waiting
+		// for child.Wait() before releasing the lock.
+		done := make(chan struct{})
+		fwdDone := make(chan struct{})
+		go func() {
+			defer close(fwdDone)
+			for {
+				select {
+				case sig := <-sigCh:
+					_ = child.Process.Signal(sig)
+				case <-done:
+					return
+				}
+			}
+		}()
+
+		err := child.Wait()
+		close(done)
+		<-fwdDone
+
+		if err != nil {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) {
 				code := exitErr.ExitCode()
 				if code < 0 {
-					code = 1
+					code = signalExitCode(exitErr.ProcessState)
 				}
 				childExitCode = code
 				return nil
@@ -843,40 +940,33 @@ func parseLockArgs(args []string) (resource string, timeout time.Duration, regPa
 	timeout = 30 * time.Second
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		switch {
-		case a == "--timeout" || a == "-timeout":
-			if i+1 >= len(args) {
-				return "", 0, "", fmt.Errorf("flag %s requires a duration value", a)
+		if val, consumed, matched, ferr := parseFlagValue(args, i, "timeout"); matched {
+			if ferr != nil {
+				return "", 0, "", ferr
 			}
-			i++
-			d, parseErr := time.ParseDuration(args[i])
-			if parseErr != nil {
-				return "", 0, "", fmt.Errorf("invalid --timeout %q: %w", args[i], parseErr)
-			}
-			timeout = d
-		case strings.HasPrefix(a, "--timeout=") || strings.HasPrefix(a, "-timeout="):
-			val := a[strings.IndexByte(a, '=')+1:]
 			d, parseErr := time.ParseDuration(val)
 			if parseErr != nil {
 				return "", 0, "", fmt.Errorf("invalid --timeout %q: %w", val, parseErr)
 			}
 			timeout = d
-		case a == "--registry" || a == "-registry":
-			if i+1 >= len(args) {
-				return "", 0, "", fmt.Errorf("flag %s requires a path value", a)
-			}
-			i++
-			regPath = args[i]
-		case strings.HasPrefix(a, "--registry=") || strings.HasPrefix(a, "-registry="):
-			regPath = a[strings.IndexByte(a, '=')+1:]
-		case strings.HasPrefix(a, "-"):
-			return "", 0, "", fmt.Errorf("unknown flag %q", a)
-		default:
-			if resource != "" {
-				return "", 0, "", fmt.Errorf("unexpected extra argument %q", a)
-			}
-			resource = a
+			i += consumed
+			continue
 		}
+		if val, consumed, matched, ferr := parseFlagValue(args, i, "registry"); matched {
+			if ferr != nil {
+				return "", 0, "", ferr
+			}
+			regPath = val
+			i += consumed
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			return "", 0, "", fmt.Errorf("unknown flag %q", a)
+		}
+		if resource != "" {
+			return "", 0, "", fmt.Errorf("unexpected extra argument %q", a)
+		}
+		resource = a
 	}
 
 	if strings.TrimSpace(resource) == "" {
@@ -886,6 +976,69 @@ func parseLockArgs(args []string) (resource string, timeout time.Duration, regPa
 		return "", 0, "", fmt.Errorf("--timeout must be positive (got %s)", timeout)
 	}
 	return resource, timeout, regPath, nil
+}
+
+// parseFlagValue parses --name value, -name value, --name=value, or -name=value.
+// It returns (value, extraArgsConsumed, matched, err) and rejects empty values.
+func parseFlagValue(args []string, i int, name string) (string, int, bool, error) {
+	a := args[i]
+	longFlag := "--" + name
+	shortFlag := "-" + name
+	if a == longFlag || a == shortFlag {
+		if i+1 >= len(args) {
+			return "", 0, true, fmt.Errorf("flag %s requires a value", a)
+		}
+		if strings.TrimSpace(args[i+1]) == "" {
+			return "", 0, true, fmt.Errorf("flag %s must not be empty", a)
+		}
+		return args[i+1], 1, true, nil
+	}
+	if strings.HasPrefix(a, longFlag+"=") || strings.HasPrefix(a, shortFlag+"=") {
+		eq := strings.IndexByte(a, '=')
+		val := a[eq+1:]
+		if strings.TrimSpace(val) == "" {
+			return "", 0, true, fmt.Errorf("flag %s must not be empty", a[:eq])
+		}
+		return val, 0, true, nil
+	}
+	return "", 0, false, nil
+}
+
+func cleanupChromeDirIfSafe(store *registry.Store, lane registry.Lane) {
+	if laneHasLivePIDs(lane.PIDs) {
+		return
+	}
+	chromeDir, ok := fsutil.SafeChromeDir(store.StateDir(), lane.Slug)
+	if !ok {
+		return
+	}
+	if info, err := os.Lstat(chromeDir); err == nil && info.Mode().IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		_ = os.RemoveAll(chromeDir)
+	}
+}
+
+func isLinkedWorktree(worktreePath string) bool {
+	info, err := os.Lstat(filepath.Join(worktreePath, ".git"))
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	gitDir, err := gitRevParse(worktreePath, "--git-dir")
+	if err != nil || gitDir == "" {
+		return false
+	}
+	commonDir, err := gitRevParse(worktreePath, "--git-common-dir")
+	if err != nil || commonDir == "" {
+		return false
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(worktreePath, gitDir)
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(worktreePath, commonDir)
+	}
+	canonGitDir, err1 := fsutil.CanonicalPath(gitDir)
+	canonCommonDir, err2 := fsutil.CanonicalPath(commonDir)
+	return err1 == nil && err2 == nil && canonGitDir != canonCommonDir
 }
 
 func findBaseDBURL(worktreePath, repoRoot, envFile string) string {
@@ -917,20 +1070,6 @@ func mergeUniqueStrings(a, b []string) []string {
 	return out
 }
 
-func canonicalPath(dir string) (string, error) {
-	if strings.TrimSpace(dir) == "" {
-		dir = "."
-	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return "", err
-	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved, nil
-	}
-	return filepath.Clean(abs), nil
-}
-
 func resolveEnvFile(worktreePath, envFile string) string {
 	if envFile == "" {
 		envFile = ".env.local"
@@ -947,7 +1086,7 @@ func detectGitMeta(worktreePath string) (repoRoot, repoName, branch string) {
 
 	toplevel, errTop := gitRevParse(worktreePath, "--show-toplevel")
 	if errTop == nil && toplevel != "" {
-		if resolved, err := canonicalPath(toplevel); err == nil {
+		if resolved, err := fsutil.CanonicalPath(toplevel); err == nil {
 			repoRoot = resolved
 		} else {
 			repoRoot = toplevel
@@ -959,7 +1098,7 @@ func detectGitMeta(worktreePath string) (repoRoot, repoName, branch string) {
 		if !filepath.IsAbs(commonDir) {
 			commonDir = filepath.Join(worktreePath, commonDir)
 		}
-		if resolved, err := canonicalPath(commonDir); err == nil {
+		if resolved, err := fsutil.CanonicalPath(commonDir); err == nil {
 			commonDir = resolved
 		} else {
 			commonDir = filepath.Clean(commonDir)
