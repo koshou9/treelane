@@ -1,0 +1,28 @@
+# Binaries and build artifacts
+/bin/
+/dist/
+/treelane
+/treelane.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test and coverage outputs
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Local environment files
+.env.local
+.env.*.local
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/

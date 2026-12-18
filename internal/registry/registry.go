@@ -1,0 +1,632 @@
+// Package registry manages local worktree lane allocations, port ranges,
+// RFC 6761 .localhost URLs, database names, and cross-process advisory locks.
+package registry
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	// SchemaVersion is the on-disk registry JSON schema version.
+	SchemaVersion = 1
+	// DefaultPortStart is the first TCP port in the default allocation pool.
+	DefaultPortStart = 4100
+	// DefaultPortEnd is the last TCP port in the default allocation pool (inclusive).
+	DefaultPortEnd = 5999
+	// DefaultPortWidth is the default number of contiguous ports reserved per lane.
+	DefaultPortWidth = 10
+
+	defaultLockTimeout = 30 * time.Second
+	lockPollInterval   = 15 * time.Millisecond
+	maxDNSSlugLen      = 40
+	maxDBSlugLen       = 28
+	emptySlugFallback  = "lane"
+)
+
+// Lane describes the allocated resources for a single git worktree.
+type Lane struct {
+	ID           string    `json:"id"`
+	RepoRoot     string    `json:"repo_root"`
+	RepoName     string    `json:"repo_name"`
+	WorktreePath string    `json:"worktree_path"`
+	Branch       string    `json:"branch"`
+	Slug         string    `json:"slug"`
+	PortStart    int       `json:"port_start"`
+	PortEnd      int       `json:"port_end"`
+	URL          string    `json:"url"`
+	DBName       string    `json:"db_name"`
+	ChromePort   int       `json:"chrome_port"`
+	Stack        string    `json:"stack"`
+	PIDs         []int     `json:"pids"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// Registry is the persisted mapping of canonical worktree paths to lanes.
+type Registry struct {
+	Version int             `json:"version"`
+	Lanes   map[string]Lane `json:"lanes"`
+}
+
+// AllocateRequest specifies inputs for creating or updating a lane allocation.
+type AllocateRequest struct {
+	RepoRoot     string
+	RepoName     string
+	WorktreePath string
+	Branch       string
+	Stack        string
+	// PortWidth sets the contiguous port block size; values <= 0 default to
+	// DefaultPortWidth (10). When re-allocating an existing lane with PortWidth <= 0,
+	// the existing lane's width is preserved.
+	PortWidth int
+	// ChromePortOffset sets ChromePort as PortStart + ChromePortOffset.
+	// Values <= 0 default to the last port in the allocated range (PortEnd).
+	// Positive values must be strictly less than the lane's port width.
+	ChromePortOffset int
+}
+
+// Store provides concurrency-safe access to a treelane registry file and
+// associated sibling named lockfiles.
+type Store struct {
+	path        string
+	portStart   int
+	portEnd     int
+	lockTimeout time.Duration
+}
+
+// DefaultPath returns the registry JSON path following TREELANE_REGISTRY,
+// then XDG_STATE_HOME/treelane/registry.json, else ~/.local/state/treelane/registry.json.
+func DefaultPath() string {
+	if env := strings.TrimSpace(os.Getenv("TREELANE_REGISTRY")); env != "" {
+		return filepath.Clean(env)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+		return filepath.Join(xdg, "treelane", "registry.json")
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".local", "state", "treelane", "registry.json")
+	}
+	return filepath.Join(os.TempDir(), "treelane", "registry.json")
+}
+
+// Open returns a Store backed by path. An empty path selects DefaultPath().
+func Open(path string) *Store {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		p = DefaultPath()
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return &Store{
+		path:        filepath.Clean(p),
+		portStart:   DefaultPortStart,
+		portEnd:     DefaultPortEnd,
+		lockTimeout: defaultLockTimeout,
+	}
+}
+
+// Path returns the resolved filesystem path of the registry JSON file.
+func (s *Store) Path() string {
+	return s.path
+}
+
+// StateDir returns the directory containing the registry file and sibling state.
+func (s *Store) StateDir() string {
+	return filepath.Dir(s.path)
+}
+
+// UpdatePIDs replaces the recorded PID list and UpdatedAt for an existing lane.
+// It returns os.ErrNotExist if no lane is registered for worktreePath.
+func (s *Store) UpdatePIDs(worktreePath string, pids []int) error {
+	wtPath, err := canonicalPath(worktreePath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	} else if err != nil {
+		return fmt.Errorf("registry: stat %s: %w", s.path, err)
+	}
+
+	return s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+		reg, err := s.loadLocked()
+		if err != nil {
+			return err
+		}
+		lane, ok := reg.Lanes[wtPath]
+		if !ok {
+			return os.ErrNotExist
+		}
+		clean := make([]int, len(pids))
+		copy(clean, pids)
+		lane.PIDs = clean
+		lane.UpdatedAt = time.Now().UTC()
+		reg.Lanes[wtPath] = lane
+		return s.saveAtomicLocked(reg)
+	})
+}
+
+// Slugify converts input into a lowercase ASCII DNS-safe slug separated by '-'.
+// The result is cleanly truncated and falls back to "lane" when empty.
+func Slugify(input string) string {
+	return slugifyWithSep(input, '-', maxDNSSlugLen)
+}
+
+// DBSlugify converts input into a lowercase ASCII database-safe slug separated by '_'.
+// The result is cleanly truncated so "<repo>_<branch>" stays well under 63 bytes,
+// and falls back to "lane" when empty.
+func DBSlugify(input string) string {
+	return slugifyWithSep(input, '_', maxDBSlugLen)
+}
+
+func slugifyWithSep(input string, sep rune, maxLen int) string {
+	lower := strings.ToLower(input)
+	var b strings.Builder
+	b.Grow(len(lower))
+
+	pendingSep := false
+	for _, r := range lower {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			if pendingSep && b.Len() > 0 {
+				b.WriteRune(sep)
+			}
+			b.WriteRune(r)
+			pendingSep = false
+		} else if b.Len() > 0 {
+			pendingSep = true
+		}
+	}
+
+	out := b.String()
+	if maxLen > 0 && len(out) > maxLen {
+		out = out[:maxLen]
+	}
+	out = strings.Trim(out, string(sep))
+	if out == "" {
+		return emptySlugFallback
+	}
+	return out
+}
+
+// Allocate creates or idempotently updates the lane entry for req.WorktreePath.
+// Existing lanes preserve their port range when it remains non-overlapping with
+// other registered lanes and the requested width is unchanged (or <= 0).
+// New allocations skip both registered overlaps and TCP ports already bound on 127.0.0.1.
+func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
+	wtPath, err := canonicalPath(req.WorktreePath)
+	if err != nil {
+		return Lane{}, err
+	}
+
+	repoRoot := wtPath
+	if strings.TrimSpace(req.RepoRoot) != "" {
+		repoRoot, err = canonicalPath(req.RepoRoot)
+		if err != nil {
+			return Lane{}, err
+		}
+	}
+
+	repoName := strings.TrimSpace(req.RepoName)
+	if repoName == "" {
+		repoName = filepath.Base(repoRoot)
+		if repoName == "" || repoName == "." || repoName == string(filepath.Separator) {
+			repoName = filepath.Base(wtPath)
+		}
+	}
+
+	branch := strings.TrimSpace(req.Branch)
+	branchSlug := Slugify(branch)
+	repoSlug := Slugify(repoName)
+	url := fmt.Sprintf("http://%s.%s.localhost", branchSlug, repoSlug)
+	dbName := fmt.Sprintf("%s_%s", DBSlugify(repoName), DBSlugify(branch))
+
+	var allocated Lane
+	err = s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+		reg, err := s.loadLocked()
+		if err != nil {
+			return err
+		}
+
+		now := time.Now().UTC()
+		existing, exists := reg.Lanes[wtPath]
+
+		width := req.PortWidth
+		if width <= 0 {
+			if exists && existing.PortEnd >= existing.PortStart {
+				width = existing.PortEnd - existing.PortStart + 1
+			} else {
+				width = DefaultPortWidth
+			}
+		}
+
+		maxWidth := s.portEnd - s.portStart + 1
+		if width > maxWidth {
+			return fmt.Errorf("registry: requested port width %d exceeds pool [%d, %d]", width, s.portStart, s.portEnd)
+		}
+
+		chromeOffset, err := resolveChromeOffset(req.ChromePortOffset, width)
+		if err != nil {
+			return err
+		}
+
+		portStart := 0
+		portEnd := 0
+		keepExistingRange := false
+		if exists && existing.PortStart > 0 && existing.PortEnd >= existing.PortStart {
+			existingWidth := existing.PortEnd - existing.PortStart + 1
+			if existingWidth == width && !overlapsAny(existing.PortStart, existing.PortEnd, reg.Lanes, wtPath) {
+				portStart = existing.PortStart
+				portEnd = existing.PortEnd
+				keepExistingRange = true
+			}
+		}
+
+		if !keepExistingRange {
+			portStart, portEnd, err = s.findFreeRange(width, reg.Lanes, wtPath)
+			if err != nil {
+				return err
+			}
+		}
+
+		createdAt := now
+		pids := []int{}
+		laneID := makeLaneID(repoSlug, branchSlug, wtPath)
+		if exists {
+			if !existing.CreatedAt.IsZero() {
+				createdAt = existing.CreatedAt
+			}
+			if existing.PIDs != nil {
+				pids = make([]int, len(existing.PIDs))
+				copy(pids, existing.PIDs)
+			}
+			if existing.ID != "" {
+				laneID = existing.ID
+			}
+		}
+
+		lane := Lane{
+			ID:           laneID,
+			RepoRoot:     repoRoot,
+			RepoName:     repoName,
+			WorktreePath: wtPath,
+			Branch:       branch,
+			Slug:         branchSlug,
+			PortStart:    portStart,
+			PortEnd:      portEnd,
+			URL:          url,
+			DBName:       dbName,
+			ChromePort:   portStart + chromeOffset,
+			Stack:        req.Stack,
+			PIDs:         pids,
+			CreatedAt:    createdAt,
+			UpdatedAt:    now,
+		}
+
+		reg.Lanes[wtPath] = lane
+		if err := s.saveAtomicLocked(reg); err != nil {
+			return err
+		}
+		allocated = cloneLane(lane)
+		return nil
+	})
+	if err != nil {
+		return Lane{}, err
+	}
+	return allocated, nil
+}
+
+// Release removes the lane registered for worktreePath atomically.
+// It returns (true, nil) if removed, or (false, nil) if not present.
+func (s *Store) Release(worktreePath string) (bool, error) {
+	wtPath, err := canonicalPath(worktreePath)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("registry: stat %s: %w", s.path, err)
+	}
+
+	removed := false
+	err = s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+		reg, err := s.loadLocked()
+		if err != nil {
+			return err
+		}
+		if _, ok := reg.Lanes[wtPath]; !ok {
+			return nil
+		}
+		delete(reg.Lanes, wtPath)
+		if err := s.saveAtomicLocked(reg); err != nil {
+			return err
+		}
+		removed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return removed, nil
+}
+
+// Get retrieves the lane entry for worktreePath.
+func (s *Store) Get(worktreePath string) (Lane, bool, error) {
+	wtPath, err := canonicalPath(worktreePath)
+	if err != nil {
+		return Lane{}, false, err
+	}
+	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+		return Lane{}, false, nil
+	} else if err != nil {
+		return Lane{}, false, fmt.Errorf("registry: stat %s: %w", s.path, err)
+	}
+
+	var found Lane
+	var ok bool
+	err = s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+		reg, err := s.loadLocked()
+		if err != nil {
+			return err
+		}
+		lane, exists := reg.Lanes[wtPath]
+		if !exists {
+			return nil
+		}
+		found = cloneLane(lane)
+		ok = true
+		return nil
+	})
+	if err != nil {
+		return Lane{}, false, err
+	}
+	return found, ok, nil
+}
+
+// List returns all registered lanes sorted deterministically by PortStart,
+// then WorktreePath. Empty registries return an empty non-nil slice.
+func (s *Store) List() ([]Lane, error) {
+	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+		return []Lane{}, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("registry: stat %s: %w", s.path, err)
+	}
+
+	var lanes []Lane
+	err := s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+		reg, err := s.loadLocked()
+		if err != nil {
+			return err
+		}
+		lanes = make([]Lane, 0, len(reg.Lanes))
+		for _, lane := range reg.Lanes {
+			lanes = append(lanes, cloneLane(lane))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	sort.Slice(lanes, func(i, j int) bool {
+		if lanes[i].PortStart != lanes[j].PortStart {
+			return lanes[i].PortStart < lanes[j].PortStart
+		}
+		return lanes[i].WorktreePath < lanes[j].WorktreePath
+	})
+	return lanes, nil
+}
+
+// WithNamedLock acquires a cross-process advisory file lock under
+// <registryDir>/locks/<slug>.lock, executes fn while holding the lock,
+// and always releases the lock on return or panic.
+// A timeout <= 0 performs a single non-blocking attempt.
+func (s *Store) WithNamedLock(name string, timeout time.Duration, fn func() error) error {
+	lockPath := filepath.Join(filepath.Dir(s.path), "locks", Slugify(name)+".lock")
+	return s.withFileLock(lockPath, timeout, fn)
+}
+
+func (s *Store) lockPath() string {
+	return s.path + ".lock"
+}
+
+func (s *Store) withFileLock(lockPath string, timeout time.Duration, fn func() error) (retErr error) {
+	if fn == nil {
+		return errors.New("registry: lock callback must not be nil")
+	}
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return fmt.Errorf("registry: create lock directory: %w", err)
+	}
+	unlock, err := acquireFileLock(lockPath, timeout)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if uerr := unlock(); uerr != nil {
+			if retErr == nil {
+				retErr = uerr
+			} else {
+				retErr = errors.Join(retErr, uerr)
+			}
+		}
+	}()
+	return fn()
+}
+
+func (s *Store) loadLocked() (Registry, error) {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Registry{
+				Version: SchemaVersion,
+				Lanes:   make(map[string]Lane),
+			}, nil
+		}
+		return Registry{}, fmt.Errorf("registry: read %s: %w", s.path, err)
+	}
+
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return Registry{}, fmt.Errorf("registry: parse %s: expected JSON object, got null", s.path)
+	}
+
+	var reg Registry
+	if err := json.Unmarshal(data, &reg); err != nil {
+		return Registry{}, fmt.Errorf("registry: parse %s: %w", s.path, err)
+	}
+	if reg.Version != 0 && reg.Version != SchemaVersion {
+		return Registry{}, fmt.Errorf("registry: unsupported schema version %d in %s (expected %d)", reg.Version, s.path, SchemaVersion)
+	}
+	reg.Version = SchemaVersion
+	if reg.Lanes == nil {
+		reg.Lanes = make(map[string]Lane)
+	}
+	return reg, nil
+}
+
+func (s *Store) saveAtomicLocked(reg Registry) error {
+	reg.Version = SchemaVersion
+	if reg.Lanes == nil {
+		reg.Lanes = make(map[string]Lane)
+	}
+
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("registry: create directory %s: %w", dir, err)
+	}
+
+	payload, err := json.MarshalIndent(reg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("registry: marshal: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".registry-*.tmp")
+	if err != nil {
+		return fmt.Errorf("registry: create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("registry: chmod temp file: %w", err)
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("registry: write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("registry: sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("registry: close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, s.path); err != nil {
+		return fmt.Errorf("registry: replace %s: %w", s.path, err)
+	}
+	committed = true
+
+	// Best-effort directory fsync for rename durability on POSIX filesystems.
+	if df, err := os.Open(dir); err == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return nil
+}
+
+func (s *Store) findFreeRange(width int, lanes map[string]Lane, excludeKey string) (int, int, error) {
+	for start := s.portStart; start+width-1 <= s.portEnd; start += width {
+		end := start + width - 1
+		if overlapsAny(start, end, lanes, excludeKey) {
+			continue
+		}
+		if !rangePortsAvailable(start, end) {
+			continue
+		}
+		return start, end, nil
+	}
+	return 0, 0, fmt.Errorf("registry: no free port range of width %d in [%d, %d]", width, s.portStart, s.portEnd)
+}
+
+func overlapsAny(start, end int, lanes map[string]Lane, excludeKey string) bool {
+	for key, lane := range lanes {
+		if key == excludeKey {
+			continue
+		}
+		if lane.PortStart <= 0 || lane.PortEnd < lane.PortStart {
+			continue
+		}
+		if start <= lane.PortEnd && lane.PortStart <= end {
+			return true
+		}
+	}
+	return false
+}
+
+func rangePortsAvailable(start, end int) bool {
+	for port := start; port <= end; port++ {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			return false
+		}
+		_ = ln.Close()
+	}
+	return true
+}
+
+func resolveChromeOffset(offset, width int) (int, error) {
+	if offset <= 0 {
+		return width - 1, nil
+	}
+	if offset >= width {
+		return 0, fmt.Errorf("registry: chrome port offset %d out of range for port width %d", offset, width)
+	}
+	return offset, nil
+}
+
+func canonicalPath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", errors.New("registry: worktree path must not be empty")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("registry: resolve absolute path %q: %w", p, err)
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	return abs, nil
+}
+
+func makeLaneID(repoSlug, branchSlug, wtPath string) string {
+	sum := sha256.Sum256([]byte(wtPath))
+	return fmt.Sprintf("%s-%s-%s", repoSlug, branchSlug, hex.EncodeToString(sum[:4]))
+}
+
+func cloneLane(in Lane) Lane {
+	out := in
+	if in.PIDs != nil {
+		out.PIDs = make([]int, len(in.PIDs))
+		copy(out.PIDs, in.PIDs)
+	}
+	return out
+}
