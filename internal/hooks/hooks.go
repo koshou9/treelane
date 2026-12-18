@@ -2,6 +2,8 @@ package hooks
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/koshou9/treelane/internal/fsutil"
 )
 
 const (
@@ -22,9 +26,10 @@ const (
 )
 
 var (
-	validSlugRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9-_]*$`)
-	nonSlugCharRe = regexp.MustCompile(`[^a-z0-9-_]+`)
-	multiDashRe   = regexp.MustCompile(`-{2,}`)
+	validSlugRe           = regexp.MustCompile(`^[a-z0-9][a-z0-9-_]*$`)
+	nonSlugCharRe         = regexp.MustCompile(`[^a-z0-9-_]+`)
+	multiDashRe           = regexp.MustCompile(`-{2,}`)
+	treelaneSyncSegmentRe = regexp.MustCompile(`^\s*treelane\s+sync(\s|$)`)
 )
 
 // InstallResult describes the outcome of rendering or installing a host hook.
@@ -75,8 +80,8 @@ func renderClaudeRecipe() string {
 			"WorktreeRemove": []any{claudeMatcherGroup(claudeRemoveCmd)},
 		},
 	}
-	b, _ := json.MarshalIndent(doc, "", "  ")
-	return string(b) + "\n"
+	b, _ := marshalJSONIndentNoEscape(doc)
+	return string(b)
 }
 
 func claudeMatcherGroup(command string) map[string]any {
@@ -117,11 +122,8 @@ func Install(repoRoot, host string) (InstallResult, error) {
 		return installClaude(absRoot)
 	case "cursor":
 		return installCursor(absRoot)
-	case "worktrunk":
-		return installWorktrunk(absRoot)
-	default:
-		return InstallResult{}, fmt.Errorf("unsupported hook host %q", host)
 	}
+	return installWorktrunk(absRoot)
 }
 
 func installClaude(repoRoot string) (InstallResult, error) {
@@ -163,12 +165,11 @@ func installClaude(repoRoot string) (InstallResult, error) {
 		return InstallResult{Host: "claude", File: target, Action: "unchanged", Content: string(existing)}, nil
 	}
 
-	out, err := json.MarshalIndent(root, "", "  ")
+	out, err := marshalJSONIndentNoEscape(root)
 	if err != nil {
 		return InstallResult{}, fmt.Errorf("encode %s: %w", target, err)
 	}
-	out = append(out, '\n')
-	if err := writeAtomic(target, out, mode); err != nil {
+	if err := fsutil.WriteFileAtomic(target, out, mode); err != nil {
 		return InstallResult{}, err
 	}
 	return InstallResult{Host: "claude", File: target, Action: actionFor(exists), Content: string(out)}, nil
@@ -234,16 +235,13 @@ func installCursor(repoRoot string) (InstallResult, error) {
 	if exists && found {
 		return InstallResult{Host: "cursor", File: target, Action: "unchanged", Content: string(existing)}, nil
 	}
-	if !found {
-		root["setup-worktree"] = append(list, syncQuietCmd)
-	}
+	root["setup-worktree"] = append(list, syncQuietCmd)
 
-	out, err := json.MarshalIndent(root, "", "  ")
+	out, err := marshalJSONIndentNoEscape(root)
 	if err != nil {
 		return InstallResult{}, fmt.Errorf("encode %s: %w", target, err)
 	}
-	out = append(out, '\n')
-	if err := writeAtomic(target, out, mode); err != nil {
+	if err := fsutil.WriteFileAtomic(target, out, mode); err != nil {
 		return InstallResult{}, err
 	}
 	return InstallResult{Host: "cursor", File: target, Action: actionFor(exists), Content: string(out)}, nil
@@ -258,7 +256,7 @@ func installWorktrunk(repoRoot string) (InstallResult, error) {
 
 	if !exists {
 		content := "[hooks]\npre-start = \"" + syncQuietCmd + "\"\n"
-		if err := writeAtomic(target, []byte(content), mode); err != nil {
+		if err := fsutil.WriteFileAtomic(target, []byte(content), mode); err != nil {
 			return InstallResult{}, err
 		}
 		return InstallResult{Host: "worktrunk", File: target, Action: "created", Content: content}, nil
@@ -271,7 +269,7 @@ func installWorktrunk(repoRoot string) (InstallResult, error) {
 	if !changed {
 		return InstallResult{Host: "worktrunk", File: target, Action: "unchanged", Content: string(existing)}, nil
 	}
-	if err := writeAtomic(target, []byte(updated), mode); err != nil {
+	if err := fsutil.WriteFileAtomic(target, []byte(updated), mode); err != nil {
 		return InstallResult{}, err
 	}
 	return InstallResult{Host: "worktrunk", File: target, Action: "updated", Content: updated}, nil
@@ -289,54 +287,76 @@ func mergeWorktrunkTOML(content, target string) (string, bool, error) {
 	if hasTrailingNL {
 		lines = lines[:len(lines)-1]
 	}
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], "\r")
+	}
 
-	section := ""
+	var section []string
 	hooksHeaderIdx := -1
-	for i, rawLine := range lines {
-		line := strings.TrimRight(rawLine, "\r")
+	var multilineQuote byte
+	for i, line := range lines {
+		if multilineQuote != 0 {
+			multilineQuote = updateMultilineState(line, multilineQuote)
+			continue
+		}
 		trimmed := strings.TrimSpace(stripTOMLComment(line))
 		if trimmed == "" {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
 			name := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-			// Distinguish [[array]] from [table].
 			if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
-				section = "[[" + strings.TrimSpace(name[1:len(name)-1]) + "]]"
-			} else {
-				section = name
+				name = strings.TrimSpace(name[1 : len(name)-1])
 			}
-			if section == "hooks" && hooksHeaderIdx == -1 {
+			segs := splitTOMLKey(name)
+			section = segs
+			if len(segs) == 1 && segs[0] == "pre-start" {
+				return "", false, fmt.Errorf("%s already defines [%s]; refusing to overwrite", target, name)
+			}
+			if len(segs) >= 2 && segs[0] == "hooks" && segs[1] == "pre-start" {
+				return "", false, fmt.Errorf("%s already defines [%s]; refusing to overwrite", target, name)
+			}
+			if len(segs) == 1 && segs[0] == "hooks" && hooksHeaderIdx == -1 && !(strings.HasPrefix(trimmed, "[[") && strings.HasSuffix(trimmed, "]]")) {
 				hooksHeaderIdx = i
 			}
 			continue
 		}
 
-		eqIdx := strings.IndexByte(trimmed, '=')
-		if eqIdx < 0 {
-			continue
-		}
-		key := strings.TrimSpace(trimmed[:eqIdx])
-		val := strings.TrimSpace(trimmed[eqIdx+1:])
-		if (section == "hooks" && key == "pre-start") || (section == "" && key == "hooks.pre-start") {
-			if strings.Contains(val, "treelane sync") {
-				return content, false, nil
+		eqIdx := findTOMLEquals(trimmed)
+		if eqIdx >= 0 {
+			keySegs := splitTOMLKey(trimmed[:eqIdx])
+			val := strings.TrimSpace(trimmed[eqIdx+1:])
+			if len(section) == 0 {
+				if len(keySegs) == 1 && keySegs[0] == "hooks" {
+					return "", false, fmt.Errorf("%s already defines top-level hooks (%s); refusing to overwrite", target, val)
+				}
+				if len(keySegs) >= 1 && keySegs[0] == "pre-start" {
+					return "", false, fmt.Errorf("%s already defines top-level pre-start (%s); refusing to overwrite", target, val)
+				}
+				if len(keySegs) >= 2 && keySegs[0] == "hooks" && keySegs[1] == "pre-start" {
+					if hasTreelaneSyncCommand(val) {
+						return content, false, nil
+					}
+					return "", false, fmt.Errorf("%s already defines hooks.pre-start (%s); refusing to overwrite", target, val)
+				}
+			} else if len(section) == 1 && section[0] == "hooks" && len(keySegs) >= 1 && keySegs[0] == "pre-start" {
+				if len(keySegs) == 1 && hasTreelaneSyncCommand(val) {
+					return content, false, nil
+				}
+				return "", false, fmt.Errorf("%s already defines pre-start (%s); refusing to overwrite", target, val)
 			}
-			return "", false, fmt.Errorf("%s already defines pre-start (%s); refusing to overwrite", target, val)
 		}
+
+		multilineQuote = updateMultilineState(line, multilineQuote)
 	}
 
 	entry := `pre-start = "` + syncQuietCmd + `"`
-	var suffix string
-	if eol == "\r\n" {
-		suffix = "\r"
-	}
 	if hooksHeaderIdx >= 0 {
 		outLines := make([]string, 0, len(lines)+1)
 		outLines = append(outLines, lines[:hooksHeaderIdx+1]...)
-		outLines = append(outLines, entry+suffix)
+		outLines = append(outLines, entry)
 		outLines = append(outLines, lines[hooksHeaderIdx+1:]...)
-		return strings.Join(outLines, "\n") + "\n", true, nil
+		return strings.Join(outLines, eol) + eol, true, nil
 	}
 
 	var b strings.Builder
@@ -352,6 +372,196 @@ func mergeWorktrunkTOML(content, target string) (string, bool, error) {
 	b.WriteString(entry)
 	b.WriteString(eol)
 	return b.String(), true, nil
+}
+
+// updateMultilineState tracks entry/exit of TOML """ and ”' multiline strings
+// across a single line, ignoring comments and single-line quoted strings.
+func updateMultilineState(line string, active byte) byte {
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if active != 0 {
+			if active == '"' && c == '\\' {
+				i++
+				continue
+			}
+			if c == active && i+2 < len(line) && line[i+1] == active && line[i+2] == active {
+				active = 0
+				i += 2
+			}
+			continue
+		}
+		if c == '#' {
+			break
+		}
+		if c == '"' || c == '\'' {
+			if i+2 < len(line) && line[i+1] == c && line[i+2] == c {
+				active = c
+				i += 2
+				continue
+			}
+			quote := c
+			i++
+			for i < len(line) {
+				if quote == '"' && line[i] == '\\' {
+					i += 2
+					continue
+				}
+				if line[i] == quote {
+					break
+				}
+				i++
+			}
+		}
+	}
+	return active
+}
+
+func findTOMLEquals(line string) int {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && !escaped {
+				escaped = true
+				continue
+			}
+			if c == quote && !escaped {
+				quote = 0
+			}
+			escaped = false
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '=' {
+			return i
+		}
+	}
+	return -1
+}
+
+func splitTOMLKey(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var segs []string
+	var cur strings.Builder
+	var quote byte
+	escaped := false
+	flush := func() {
+		s := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+			s = s[1 : len(s)-1]
+		}
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && !escaped {
+				escaped = true
+				cur.WriteByte(c)
+				continue
+			}
+			if c == quote && !escaped {
+				quote = 0
+			}
+			escaped = false
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '.' {
+			flush()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return segs
+}
+
+func hasTreelaneSyncCommand(val string) bool {
+	s := strings.TrimSpace(val)
+	switch {
+	case len(s) >= 6 && strings.HasPrefix(s, `"""`) && strings.HasSuffix(s, `"""`):
+		s = s[3 : len(s)-3]
+	case len(s) >= 6 && strings.HasPrefix(s, `'''`) && strings.HasSuffix(s, `'''`):
+		s = s[3 : len(s)-3]
+	case len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"':
+		s = s[1 : len(s)-1]
+	case len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'':
+		s = s[1 : len(s)-1]
+	}
+	for _, seg := range splitShellCommandSegments(s) {
+		if treelaneSyncSegmentRe.MatchString(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitShellCommandSegments(cmd string) []string {
+	var segs []string
+	var cur strings.Builder
+	var quote byte
+	escaped := false
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && !escaped {
+				escaped = true
+				cur.WriteByte(c)
+				continue
+			}
+			if c == quote && !escaped {
+				quote = 0
+			}
+			escaped = false
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			cur.WriteByte(c)
+			continue
+		}
+		if escaped {
+			escaped = false
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if (c == '&' || c == '|') && i+1 < len(cmd) && cmd[i+1] == c {
+			segs = append(segs, cur.String())
+			cur.Reset()
+			i++
+			continue
+		}
+		if c == ';' || c == '|' || c == '\n' {
+			segs = append(segs, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	segs = append(segs, cur.String())
+	return segs
 }
 
 // stripTOMLComment removes trailing # comments outside single/double quotes.
@@ -412,15 +622,18 @@ func ClaudeCreate(stdin io.Reader, stderr io.Writer, onCreated func(worktreePath
 		}
 	}
 
-	repoRoot, err := gitStdout(cwd, "rev-parse", "--show-toplevel")
+	commonDir, err := gitStdout(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
-		return "", fmt.Errorf("resolve git repo root from %s: %w", cwd, err)
+		return "", fmt.Errorf("resolve git common dir from %s: %w", cwd, err)
 	}
-	canonicalRoot, err := filepath.EvalSymlinks(repoRoot)
+	canonicalCommon, err := fsutil.CanonicalPath(commonDir)
 	if err != nil {
-		return "", fmt.Errorf("canonicalize repo root %s: %w", repoRoot, err)
+		return "", fmt.Errorf("canonicalize git common dir %s: %w", commonDir, err)
 	}
-	canonicalRoot = filepath.Clean(canonicalRoot)
+	canonicalRoot, err := fsutil.CanonicalPath(filepath.Dir(canonicalCommon))
+	if err != nil {
+		return "", fmt.Errorf("canonicalize repo root %s: %w", filepath.Dir(canonicalCommon), err)
+	}
 
 	slug, err := sanitizeWorktreeSlug(in.Name)
 	if err != nil {
@@ -429,6 +642,26 @@ func ClaudeCreate(stdin io.Reader, stderr io.Writer, onCreated func(worktreePath
 
 	target := filepath.Join(canonicalRoot, ".claude", "worktrees", slug)
 	branch := "worktree-" + slug
+	createdWorktree := false
+	createdBranch := false
+	rollback := func() {
+		if createdWorktree {
+			_ = runGit(canonicalRoot, stderr, "worktree", "remove", "--force", target)
+		}
+		if createdBranch {
+			_ = runGit(canonicalRoot, stderr, "branch", "-D", branch)
+		}
+	}
+
+	// Refuse symlinked ancestors under canonicalRoot before touching the filesystem.
+	for _, anc := range []string{
+		filepath.Join(canonicalRoot, ".claude"),
+		filepath.Join(canonicalRoot, ".claude", "worktrees"),
+	} {
+		if info, lerr := os.Lstat(anc); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("worktree path component %q is a symlink below repo root", anc)
+		}
+	}
 
 	if _, statErr := os.Lstat(target); statErr == nil {
 		if !isRegisteredWorktree(canonicalRoot, target) {
@@ -445,10 +678,13 @@ func ClaudeCreate(stdin io.Reader, stderr io.Writer, onCreated func(worktreePath
 			if err := runGit(canonicalRoot, stderr, "worktree", "add", target, branch); err != nil {
 				return "", fmt.Errorf("git worktree add %s: %w", target, err)
 			}
+			createdWorktree = true
 		} else {
 			if err := runGit(canonicalRoot, stderr, "worktree", "add", "-b", branch, target, "HEAD"); err != nil {
 				return "", fmt.Errorf("git worktree add -b %s %s: %w", branch, target, err)
 			}
+			createdWorktree = true
+			createdBranch = true
 		}
 	} else {
 		return "", fmt.Errorf("stat worktree target %s: %w", target, statErr)
@@ -456,12 +692,14 @@ func ClaudeCreate(stdin io.Reader, stderr io.Writer, onCreated func(worktreePath
 
 	canonicalPath, err := verifyCanonicalChild(canonicalRoot, target)
 	if err != nil {
+		rollback()
 		return "", err
 	}
 
 	if onCreated != nil {
 		if err := onCreated(canonicalPath, branch); err != nil {
 			fmt.Fprintf(stderr, "treelane: WorktreeCreate setup failed: %v\n", err)
+			rollback()
 			return "", err
 		}
 	}
@@ -502,9 +740,8 @@ func ClaudeRemove(stdin io.Reader, stderr io.Writer, onRemove func(worktreePath 
 		if !dirInfo.IsDir() {
 			return fmt.Errorf("worktree_path is not a directory: %q", clean)
 		}
-		resolved, err := filepath.EvalSymlinks(clean)
-		if err == nil {
-			target = filepath.Clean(resolved)
+		if resolved, err := fsutil.CanonicalPath(clean); err == nil {
+			target = resolved
 			if isDangerousPath(target) {
 				return fmt.Errorf("refusing to remove protected path %q", target)
 			}
@@ -519,6 +756,27 @@ func ClaudeRemove(stdin io.Reader, stderr io.Writer, onRemove func(worktreePath 
 		if gitMeta.IsDir() || !gitMeta.Mode().IsRegular() {
 			return fmt.Errorf("refusing to remove %q: not a linked git worktree", target)
 		}
+
+		commonDir, err := gitStdout(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			return fmt.Errorf("resolve git common dir for %s: %w", target, err)
+		}
+		canonicalCommon, err := fsutil.CanonicalPath(commonDir)
+		if err != nil {
+			return fmt.Errorf("canonicalize git common dir %s: %w", commonDir, err)
+		}
+		mainRepoRoot, err := fsutil.CanonicalPath(filepath.Dir(canonicalCommon))
+		if err != nil {
+			return fmt.Errorf("canonicalize main repo root for %s: %w", target, err)
+		}
+		allowedRoot := filepath.Join(mainRepoRoot, ".claude", "worktrees")
+		if !isStrictChild(allowedRoot, target) {
+			return fmt.Errorf("refusing to remove %q: outside %q", target, allowedRoot)
+		}
+
+		if err := runGit(canonicalCommon, stderr, "worktree", "remove", "--force", target); err != nil {
+			return fmt.Errorf("git worktree remove %s: %w", target, err)
+		}
 	}
 
 	if onRemove != nil {
@@ -526,59 +784,60 @@ func ClaudeRemove(stdin io.Reader, stderr io.Writer, onRemove func(worktreePath 
 			return err
 		}
 	}
-
-	if !exists {
-		return nil
-	}
-
-	commonDir, err := gitStdout(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return fmt.Errorf("resolve git common dir for %s: %w", target, err)
-	}
-	if err := runGit(commonDir, stderr, "worktree", "remove", "--force", target); err != nil {
-		return fmt.Errorf("git worktree remove %s: %w", target, err)
-	}
 	return nil
 }
 
 func sanitizeWorktreeSlug(raw string) (string, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return fmt.Sprintf("wt-%d", time.Now().UnixNano()), nil
 	}
-	if strings.Contains(s, "..") || strings.ContainsAny(s, "/\\\x00") {
+	if strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "/\\\x00") {
 		return "", fmt.Errorf("invalid worktree name %q: must be a single path segment without '/' or '..'", raw)
 	}
-	s = strings.ToLower(s)
-	s = nonSlugCharRe.ReplaceAllString(s, "-")
+	normalized := strings.ToLower(trimmed)
+	s := nonSlugCharRe.ReplaceAllString(normalized, "-")
 	s = multiDashRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-_")
 	if len(s) > 63 {
 		s = strings.TrimRight(s[:63], "-_")
 	}
-	if s == "" || !validSlugRe.MatchString(s) {
+	if s == "" {
+		s = "wt"
+	}
+	if s != normalized {
+		if len(s) > 56 {
+			s = strings.TrimRight(s[:56], "-_")
+			if s == "" {
+				s = "wt"
+			}
+		}
+		sum := sha256.Sum256([]byte(trimmed))
+		s = s + "-" + hex.EncodeToString(sum[:3])
+	}
+	if !validSlugRe.MatchString(s) {
 		return "", fmt.Errorf("invalid worktree name %q: cannot produce a safe slug", raw)
 	}
 	return s, nil
 }
 
 func verifyCanonicalChild(canonicalRoot, target string) (string, error) {
-	canonicalPath, err := filepath.EvalSymlinks(target)
+	cleanRoot := filepath.Clean(canonicalRoot)
+	cleanTarget := filepath.Clean(target)
+	if !filepath.IsAbs(cleanTarget) {
+		return "", fmt.Errorf("worktree path is not absolute: %q", cleanTarget)
+	}
+	if !isStrictChild(cleanRoot, cleanTarget) {
+		return "", fmt.Errorf("worktree path %q escapes repo root %q", cleanTarget, cleanRoot)
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
 	if err != nil {
-		return "", fmt.Errorf("canonicalize worktree path %s: %w", target, err)
+		return "", fmt.Errorf("worktree path %q escapes repo root %q", cleanTarget, cleanRoot)
 	}
-	canonicalPath = filepath.Clean(canonicalPath)
-	if !filepath.IsAbs(canonicalPath) {
-		return "", fmt.Errorf("worktree path is not absolute: %q", canonicalPath)
-	}
-	rel, err := filepath.Rel(canonicalRoot, canonicalPath)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("worktree path %q escapes repo root %q", canonicalPath, canonicalRoot)
-	}
-	cur := canonicalRoot
+	cur := cleanRoot
 	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
 		if seg == "" || seg == "." || seg == ".." {
-			return "", fmt.Errorf("worktree path %q contains invalid segment %q", canonicalPath, seg)
+			return "", fmt.Errorf("worktree path %q contains invalid segment %q", cleanTarget, seg)
 		}
 		cur = filepath.Join(cur, seg)
 		info, err := os.Lstat(cur)
@@ -589,7 +848,23 @@ func verifyCanonicalChild(canonicalRoot, target string) (string, error) {
 			return "", fmt.Errorf("worktree path component %q is a symlink below repo root", cur)
 		}
 	}
+	canonicalPath, err := filepath.EvalSymlinks(cleanTarget)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize worktree path %s: %w", cleanTarget, err)
+	}
+	canonicalPath = filepath.Clean(canonicalPath)
+	if canonicalPath != cleanTarget {
+		return "", fmt.Errorf("worktree path %q resolved unexpectedly to %q", cleanTarget, canonicalPath)
+	}
 	return canonicalPath, nil
+}
+
+func isStrictChild(parent, child string) bool {
+	rel, err := filepath.Rel(filepath.Clean(parent), filepath.Clean(child))
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func isDangerousPath(clean string) bool {
@@ -601,7 +876,7 @@ func isDangerousPath(clean string) bool {
 		if clean == cleanHome {
 			return true
 		}
-		if resolvedHome, err := filepath.EvalSymlinks(cleanHome); err == nil && clean == filepath.Clean(resolvedHome) {
+		if resolvedHome, err := fsutil.CanonicalPath(cleanHome); err == nil && clean == resolvedHome {
 			return true
 		}
 	}
@@ -613,11 +888,10 @@ func isRegisteredWorktree(canonicalRoot, target string) bool {
 	if err != nil || !gitMeta.Mode().IsRegular() {
 		return false
 	}
-	resolvedTarget, err := filepath.EvalSymlinks(target)
+	resolvedTarget, err := fsutil.CanonicalPath(target)
 	if err != nil {
 		return false
 	}
-	resolvedTarget = filepath.Clean(resolvedTarget)
 
 	out, err := gitStdout(canonicalRoot, "worktree", "list", "--porcelain")
 	if err != nil {
@@ -628,7 +902,7 @@ func isRegisteredWorktree(canonicalRoot, target string) bool {
 			continue
 		}
 		p := strings.TrimPrefix(line, "worktree ")
-		if resolved, err := filepath.EvalSymlinks(p); err == nil && filepath.Clean(resolved) == resolvedTarget {
+		if resolved, err := fsutil.CanonicalPath(p); err == nil && resolved == resolvedTarget {
 			return true
 		}
 		if filepath.Clean(p) == resolvedTarget {
@@ -736,46 +1010,20 @@ func ensureSliceField(parent map[string]any, key, path string) ([]any, error) {
 	return list, nil
 }
 
+func marshalJSONIndentNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func actionFor(exists bool) string {
 	if exists {
 		return "updated"
 	}
 	return "created"
-}
-
-func writeAtomic(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create dir %s: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".treelane-hook-*")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	keep := false
-	defer func() {
-		if !keep {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("sync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename temp file to %s: %w", path, err)
-	}
-	keep = true
-	return nil
 }

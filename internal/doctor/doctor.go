@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/koshou9/treelane/internal/fsutil"
 	"github.com/koshou9/treelane/internal/registry"
 )
 
@@ -34,10 +35,17 @@ type Finding struct {
 	Fixed    bool   `json:"fixed"`
 }
 
-// Report summarizes all findings and how many were repaired.
+// Report summarizes all findings and how many were repaired or failed.
 type Report struct {
 	Findings []Finding `json:"findings"`
 	Fixed    int       `json:"fixed"`
+	Failed   int       `json:"failed,omitempty"`
+}
+
+// ProbeSupported reports whether the current platform supports native PID
+// liveness probing and termination without a custom Options.ProbePID.
+func ProbeSupported() bool {
+	return probeSupported
 }
 
 // Scan inspects registered lanes and git lockfiles. With Fix enabled, it
@@ -77,6 +85,7 @@ func Scan(opts Options) (Report, error) {
 
 			_, statErr := os.Stat(lane.WorktreePath)
 			if errors.Is(statErr, os.ErrNotExist) {
+				remainingOrphans := 0
 				if doProbe {
 					for _, pid := range lane.PIDs {
 						if pid <= 0 || !probe(pid) {
@@ -91,14 +100,27 @@ func Scan(opts Options) (Report, error) {
 						if opts.Fix && opts.KillOrphans {
 							if err := terminatePID(pid); err != nil {
 								f.Message = fmt.Sprintf("failed to terminate orphan pid %d: %v", pid, err)
+								report.Failed++
+								remainingOrphans++
 							} else {
 								f.Fixed = true
 								f.Message = fmt.Sprintf("sent SIGTERM to orphan pid %d", pid)
 								report.Fixed++
 							}
+						} else {
+							remainingOrphans++
 						}
 						report.Findings = append(report.Findings, f)
 					}
+				} else if opts.Fix && opts.KillOrphans && !probeSupported && len(lane.PIDs) > 0 {
+					remainingOrphans += len(lane.PIDs)
+					report.Failed++
+					report.Findings = append(report.Findings, Finding{
+						Kind:     "orphan_pid",
+						Severity: "error",
+						Target:   lane.WorktreePath,
+						Message:  "orphan PID probing/termination is not supported on this platform",
+					})
 				}
 
 				f := Finding{
@@ -108,23 +130,28 @@ func Scan(opts Options) (Report, error) {
 					Message:  "registered worktree no longer exists",
 				}
 				if opts.Fix {
-					removed, err := opts.Store.Release(lane.WorktreePath)
-					if err != nil {
-						return report, err
-					}
-					if removed {
-						f.Fixed = true
-						f.Message = "released stale lane"
-						if chromeDir, ok := safeChromeDir(stateDir, lane.Slug); ok {
-							if info, lerr := os.Lstat(chromeDir); lerr == nil && info.Mode()&os.ModeSymlink == 0 {
-								if rerr := os.RemoveAll(chromeDir); rerr == nil {
-									f.Message = "released stale lane and removed chrome dir"
-								} else {
-									f.Message = fmt.Sprintf("released stale lane (chrome cleanup failed: %v)", rerr)
+					if remainingOrphans > 0 {
+						f.Message = fmt.Sprintf("registered worktree no longer exists; keeping lane because %d orphan pid(s) remain running", remainingOrphans)
+					} else {
+						removed, err := opts.Store.Release(lane.WorktreePath)
+						if err != nil {
+							return report, err
+						}
+						if removed {
+							f.Fixed = true
+							f.Message = "released stale lane"
+							if chromeDir, ok := fsutil.SafeChromeDir(stateDir, lane.Slug); ok {
+								if info, lerr := os.Lstat(chromeDir); lerr == nil && info.Mode()&os.ModeSymlink == 0 {
+									if rerr := os.RemoveAll(chromeDir); rerr == nil {
+										f.Message = "released stale lane and removed chrome dir"
+									} else {
+										f.Message = fmt.Sprintf("released stale lane (chrome cleanup failed: %v)", rerr)
+										report.Failed++
+									}
 								}
 							}
+							report.Fixed++
 						}
-						report.Fixed++
 					}
 				}
 				report.Findings = append(report.Findings, f)
@@ -145,13 +172,13 @@ func Scan(opts Options) (Report, error) {
 				continue
 			}
 
-			alive := make([]int, 0, len(lane.PIDs))
+			var deadPIDs []int
 			var deadFindings []int
 			for _, pid := range lane.PIDs {
 				if pid > 0 && probe(pid) {
-					alive = append(alive, pid)
 					continue
 				}
+				deadPIDs = append(deadPIDs, pid)
 				idx := len(report.Findings)
 				report.Findings = append(report.Findings, Finding{
 					Kind:     "dead_pid",
@@ -162,14 +189,17 @@ func Scan(opts Options) (Report, error) {
 				deadFindings = append(deadFindings, idx)
 			}
 
-			if opts.Fix && len(deadFindings) > 0 {
-				if err := opts.Store.UpdatePIDs(lane.WorktreePath, alive); err != nil {
+			if opts.Fix && len(deadPIDs) > 0 {
+				removed, err := opts.Store.PrunePIDs(lane.WorktreePath, deadPIDs)
+				if err != nil {
 					return report, err
 				}
-				for _, idx := range deadFindings {
-					report.Findings[idx].Fixed = true
-					report.Findings[idx].Message += " (pruned)"
-					report.Fixed++
+				if removed {
+					for _, idx := range deadFindings {
+						report.Findings[idx].Fixed = true
+						report.Findings[idx].Message += " (pruned)"
+						report.Fixed++
+					}
 				}
 			}
 		}
@@ -189,8 +219,8 @@ func Scan(opts Options) (Report, error) {
 		}
 		seenLocks[key] = true
 
-		info, err := os.Stat(lockPath)
-		if err != nil || info.IsDir() {
+		info, err := os.Lstat(lockPath)
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		age := now.Sub(info.ModTime())
@@ -205,8 +235,19 @@ func Scan(opts Options) (Report, error) {
 			Message:  fmt.Sprintf("git index.lock is %s old (threshold %s)", age.Round(time.Second), staleAge),
 		}
 		if opts.Fix {
-			if err := os.Remove(lockPath); err != nil {
+			cur, lerr := os.Lstat(lockPath)
+			if lerr != nil {
+				if errors.Is(lerr, os.ErrNotExist) {
+					continue
+				}
+				f.Message = fmt.Sprintf("failed to re-stat stale git index.lock: %v", lerr)
+				report.Failed++
+			} else if !cur.Mode().IsRegular() || !cur.ModTime().Equal(info.ModTime()) || cur.Size() != info.Size() || time.Since(cur.ModTime()) <= staleAge {
+				f.Message = "skipped git index.lock: file changed during scan"
+				report.Failed++
+			} else if err := os.Remove(lockPath); err != nil {
 				f.Message = fmt.Sprintf("failed to remove stale git index.lock: %v", err)
+				report.Failed++
 			} else {
 				f.Fixed = true
 				f.Message = fmt.Sprintf("removed stale git index.lock (%s old)", age.Round(time.Second))
@@ -217,19 +258,6 @@ func Scan(opts Options) (Report, error) {
 	}
 
 	return report, nil
-}
-
-func safeChromeDir(stateDir, slug string) (string, bool) {
-	if slug == "" || slug == "." || slug == ".." || strings.ContainsAny(slug, `/\`) {
-		return "", false
-	}
-	base := filepath.Clean(filepath.Join(stateDir, "chrome"))
-	target := filepath.Clean(filepath.Join(base, slug))
-	rel, err := filepath.Rel(base, target)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", false
-	}
-	return target, true
 }
 
 func resolveGitDir(dir string) string {
@@ -262,12 +290,8 @@ func resolveGitDir(dir string) string {
 }
 
 func canonicalKey(path string) string {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Clean(path)
+	if canonical, err := fsutil.CanonicalPath(path); err == nil {
+		return canonical
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(abs)
+	return filepath.Clean(path)
 }
