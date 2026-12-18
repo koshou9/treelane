@@ -5,6 +5,7 @@ package doctor
 import (
 	"errors"
 	"fmt"
+	"os"
 	"syscall"
 )
 
@@ -19,8 +20,8 @@ func defaultProbePID(pid int) bool {
 }
 
 func terminatePID(pid int) error {
-	if pid <= 0 {
-		return fmt.Errorf("invalid pid %d", pid)
+	if pid <= 1 || pid == os.Getpid() || pid == os.Getppid() {
+		return fmt.Errorf("refusing to signal protected pid %d", pid)
 	}
 	err := syscall.Kill(pid, syscall.SIGTERM)
 	if errors.Is(err, syscall.ESRCH) {

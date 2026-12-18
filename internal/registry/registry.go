@@ -4,18 +4,24 @@ package registry
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/koshou9/treelane/internal/fsutil"
 )
 
 const (
@@ -32,10 +38,18 @@ const (
 	DefaultProxyPort = 4080
 
 	defaultLockTimeout = 30 * time.Second
-	lockPollInterval   = 15 * time.Millisecond
 	maxDNSSlugLen      = 40
 	maxDBSlugLen       = 28
+	maxDNSLabelLen     = 63
+	maxDBNameLen       = 63
 	emptySlugFallback  = "lane"
+	snapshotMaxRetries = 3
+	snapshotRetryDelay = 10 * time.Millisecond
+)
+
+var (
+	ipv6ProbeOnce sync.Once
+	ipv6Loopback  bool
 )
 
 // Lane describes the allocated resources for a single git worktree.
@@ -134,17 +148,19 @@ func (s *Store) StateDir() string {
 // UpdatePIDs replaces the recorded PID list and UpdatedAt for an existing lane.
 // It returns os.ErrNotExist if no lane is registered for worktreePath.
 func (s *Store) UpdatePIDs(worktreePath string, pids []int) error {
-	wtPath, err := canonicalPath(worktreePath)
+	wtPath, err := fsutil.CanonicalPath(worktreePath)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+	ok, err := s.exists()
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return os.ErrNotExist
-	} else if err != nil {
-		return fmt.Errorf("registry: stat %s: %w", s.path, err)
 	}
 
-	return s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+	return fsutil.WithFileLock(context.Background(), s.lockPath(), s.lockTimeout, func() error {
 		reg, err := s.loadLocked()
 		if err != nil {
 			return err
@@ -153,13 +169,72 @@ func (s *Store) UpdatePIDs(worktreePath string, pids []int) error {
 		if !ok {
 			return os.ErrNotExist
 		}
-		clean := make([]int, len(pids))
-		copy(clean, pids)
+		clean := slices.Clone(pids)
+		if clean == nil {
+			clean = []int{}
+		}
 		lane.PIDs = clean
 		lane.UpdatedAt = time.Now().UTC()
 		reg.Lanes[wtPath] = lane
 		return s.saveAtomicLocked(reg)
 	})
+}
+
+// PrunePIDs removes only PIDs present in deadPIDs from the lane's recorded PID
+// list under the registry lock, preserving any concurrently added live PIDs.
+// It saves atomically only when at least one PID is removed and reports whether
+// any PID was removed.
+func (s *Store) PrunePIDs(worktreePath string, deadPIDs []int) (bool, error) {
+	wtPath, err := fsutil.CanonicalPath(worktreePath)
+	if err != nil {
+		return false, err
+	}
+	if len(deadPIDs) == 0 {
+		return false, nil
+	}
+	ok, err := s.exists()
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+
+	dead := make(map[int]struct{}, len(deadPIDs))
+	for _, pid := range deadPIDs {
+		dead[pid] = struct{}{}
+	}
+
+	removed := false
+	err = fsutil.WithFileLock(context.Background(), s.lockPath(), s.lockTimeout, func() error {
+		reg, err := s.loadLocked()
+		if err != nil {
+			return err
+		}
+		lane, ok := reg.Lanes[wtPath]
+		if !ok {
+			return nil
+		}
+		kept := make([]int, 0, len(lane.PIDs))
+		for _, pid := range lane.PIDs {
+			if _, drop := dead[pid]; drop {
+				removed = true
+				continue
+			}
+			kept = append(kept, pid)
+		}
+		if !removed {
+			return nil
+		}
+		lane.PIDs = kept
+		lane.UpdatedAt = time.Now().UTC()
+		reg.Lanes[wtPath] = lane
+		return s.saveAtomicLocked(reg)
+	})
+	if err != nil {
+		return false, err
+	}
+	return removed, nil
 }
 
 // Slugify converts input into a lowercase ASCII DNS-safe slug separated by '-'.
@@ -207,16 +282,17 @@ func slugifyWithSep(input string, sep rune, maxLen int) string {
 // Allocate creates or idempotently updates the lane entry for req.WorktreePath.
 // Existing lanes preserve their port range when it remains non-overlapping with
 // other registered lanes and the requested width is unchanged (or <= 0).
-// New allocations skip both registered overlaps and TCP ports already bound on 127.0.0.1.
+// New allocations skip both registered overlaps and TCP ports already bound on 127.0.0.1
+// (and [::1] when IPv6 loopback is supported).
 func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
-	wtPath, err := canonicalPath(req.WorktreePath)
+	wtPath, err := fsutil.CanonicalPath(req.WorktreePath)
 	if err != nil {
 		return Lane{}, err
 	}
 
 	repoRoot := wtPath
 	if strings.TrimSpace(req.RepoRoot) != "" {
-		repoRoot, err = canonicalPath(req.RepoRoot)
+		repoRoot, err = fsutil.CanonicalPath(req.RepoRoot)
 		if err != nil {
 			return Lane{}, err
 		}
@@ -238,18 +314,74 @@ func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
 	branch := strings.TrimSpace(req.Branch)
 	branchSlug := Slugify(branch)
 	repoSlug := Slugify(repoName)
-	url := formatLaneURL(branchSlug, repoSlug, proxyPort)
-	dbName := fmt.Sprintf("%s_%s", DBSlugify(repoName), DBSlugify(branch))
+	baseURL := formatLaneURL(branchSlug, repoSlug, proxyPort)
+	baseDBName := fmt.Sprintf("%s_%s", DBSlugify(repoName), DBSlugify(branch))
 
 	var allocated Lane
-	err = s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+	err = fsutil.WithFileLock(context.Background(), s.lockPath(), s.lockTimeout, func() error {
 		reg, err := s.loadLocked()
 		if err != nil {
 			return err
 		}
 
-		now := time.Now().UTC()
 		existing, exists := reg.Lanes[wtPath]
+
+		hostCollides := func(candidateURL string) bool {
+			host := urlHostname(candidateURL)
+			for key, other := range reg.Lanes {
+				if key == wtPath || other.WorktreePath == wtPath {
+					continue
+				}
+				if strings.EqualFold(urlHostname(other.URL), host) {
+					return true
+				}
+			}
+			return false
+		}
+		dbNameCollides := func(candidateDB string) bool {
+			for key, other := range reg.Lanes {
+				if key == wtPath || other.WorktreePath == wtPath {
+					continue
+				}
+				if other.DBName == candidateDB {
+					return true
+				}
+			}
+			return false
+		}
+
+		suffix := shortWorktreeHash(wtPath)
+		hashedSlug := appendHashSuffix(branchSlug, suffix, '-', maxDNSLabelLen)
+		hashedURL := formatLaneURL(hashedSlug, repoSlug, proxyPort)
+
+		laneSlug := branchSlug
+		laneURL := baseURL
+		if exists && existing.Slug == hashedSlug && !hostCollides(hashedURL) {
+			laneSlug = hashedSlug
+			laneURL = hashedURL
+		} else if hostCollides(laneURL) {
+			laneSlug = hashedSlug
+			laneURL = hashedURL
+			for i := 1; hostCollides(laneURL); i++ {
+				nextSuffix := shortWorktreeHash(wtPath + strconv.Itoa(i))
+				laneSlug = appendHashSuffix(branchSlug, nextSuffix, '-', maxDNSLabelLen)
+				laneURL = formatLaneURL(laneSlug, repoSlug, proxyPort)
+			}
+		}
+
+		hashedDBName := appendHashSuffix(baseDBName, suffix, '_', maxDBNameLen)
+		laneDBName := baseDBName
+		if exists && existing.DBName == hashedDBName && !dbNameCollides(hashedDBName) {
+			laneDBName = hashedDBName
+		} else if dbNameCollides(laneDBName) {
+			laneDBName = hashedDBName
+			for i := 1; dbNameCollides(laneDBName); i++ {
+				nextSuffix := shortWorktreeHash(wtPath + strconv.Itoa(i))
+				laneDBName = appendHashSuffix(baseDBName, nextSuffix, '_', maxDBNameLen)
+			}
+		}
+
+		now := time.Now().UTC()
 
 		width := req.PortWidth
 		if width <= 0 {
@@ -297,8 +429,7 @@ func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
 				createdAt = existing.CreatedAt
 			}
 			if existing.PIDs != nil {
-				pids = make([]int, len(existing.PIDs))
-				copy(pids, existing.PIDs)
+				pids = slices.Clone(existing.PIDs)
 			}
 			if existing.ID != "" {
 				laneID = existing.ID
@@ -311,11 +442,11 @@ func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
 			RepoName:     repoName,
 			WorktreePath: wtPath,
 			Branch:       branch,
-			Slug:         branchSlug,
+			Slug:         laneSlug,
 			PortStart:    portStart,
 			PortEnd:      portEnd,
-			URL:          url,
-			DBName:       dbName,
+			URL:          laneURL,
+			DBName:       laneDBName,
 			ChromePort:   portStart + chromeOffset,
 			Stack:        req.Stack,
 			PIDs:         pids,
@@ -336,26 +467,36 @@ func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
 	return allocated, nil
 }
 
-// Release removes the lane registered for worktreePath atomically.
-// It returns (true, nil) if removed, or (false, nil) if not present.
-func (s *Store) Release(worktreePath string) (bool, error) {
-	wtPath, err := canonicalPath(worktreePath)
+// ReleaseIf conditionally removes the lane registered for worktreePath under the
+// registry lock. If the lane does not exist, it returns (Lane{}, false, nil).
+// If shouldRelease returns false, it keeps the lane and returns (lane, false, nil).
+// Otherwise it deletes the entry atomically and returns (lane, true, nil).
+func (s *Store) ReleaseIf(worktreePath string, shouldRelease func(Lane) bool) (Lane, bool, error) {
+	wtPath, err := fsutil.CanonicalPath(worktreePath)
 	if err != nil {
-		return false, err
+		return Lane{}, false, err
 	}
-	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	} else if err != nil {
-		return false, fmt.Errorf("registry: stat %s: %w", s.path, err)
+	ok, err := s.exists()
+	if err != nil {
+		return Lane{}, false, err
+	}
+	if !ok {
+		return Lane{}, false, nil
 	}
 
+	var target Lane
 	removed := false
-	err = s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+	err = fsutil.WithFileLock(context.Background(), s.lockPath(), s.lockTimeout, func() error {
 		reg, err := s.loadLocked()
 		if err != nil {
 			return err
 		}
-		if _, ok := reg.Lanes[wtPath]; !ok {
+		lane, ok := reg.Lanes[wtPath]
+		if !ok {
+			return nil
+		}
+		target = cloneLane(lane)
+		if shouldRelease != nil && !shouldRelease(cloneLane(lane)) {
 			return nil
 		}
 		delete(reg.Lanes, wtPath)
@@ -366,26 +507,35 @@ func (s *Store) Release(worktreePath string) (bool, error) {
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return Lane{}, false, err
 	}
-	return removed, nil
+	return target, removed, nil
+}
+
+// Release removes the lane registered for worktreePath atomically.
+// It returns (true, nil) if removed, or (false, nil) if not present.
+func (s *Store) Release(worktreePath string) (bool, error) {
+	_, removed, err := s.ReleaseIf(worktreePath, nil)
+	return removed, err
 }
 
 // Get retrieves the lane entry for worktreePath.
 func (s *Store) Get(worktreePath string) (Lane, bool, error) {
-	wtPath, err := canonicalPath(worktreePath)
+	wtPath, err := fsutil.CanonicalPath(worktreePath)
 	if err != nil {
 		return Lane{}, false, err
 	}
-	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+	ok, err := s.exists()
+	if err != nil {
+		return Lane{}, false, err
+	}
+	if !ok {
 		return Lane{}, false, nil
-	} else if err != nil {
-		return Lane{}, false, fmt.Errorf("registry: stat %s: %w", s.path, err)
 	}
 
 	var found Lane
-	var ok bool
-	err = s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+	var foundOK bool
+	err = fsutil.WithFileLock(context.Background(), s.lockPath(), s.lockTimeout, func() error {
 		reg, err := s.loadLocked()
 		if err != nil {
 			return err
@@ -395,84 +545,104 @@ func (s *Store) Get(worktreePath string) (Lane, bool, error) {
 			return nil
 		}
 		found = cloneLane(lane)
-		ok = true
+		foundOK = true
 		return nil
 	})
 	if err != nil {
 		return Lane{}, false, err
 	}
-	return found, ok, nil
+	return found, foundOK, nil
 }
 
 // List returns all registered lanes sorted deterministically by PortStart,
 // then WorktreePath. Empty registries return an empty non-nil slice.
 func (s *Store) List() ([]Lane, error) {
-	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+	ok, err := s.exists()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return []Lane{}, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("registry: stat %s: %w", s.path, err)
 	}
 
 	var lanes []Lane
-	err := s.withFileLock(s.lockPath(), s.lockTimeout, func() error {
+	err = fsutil.WithFileLock(context.Background(), s.lockPath(), s.lockTimeout, func() error {
 		reg, err := s.loadLocked()
 		if err != nil {
 			return err
 		}
-		lanes = make([]Lane, 0, len(reg.Lanes))
-		for _, lane := range reg.Lanes {
-			lanes = append(lanes, cloneLane(lane))
-		}
+		lanes = sortedLanes(reg.Lanes)
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	sort.Slice(lanes, func(i, j int) bool {
-		if lanes[i].PortStart != lanes[j].PortStart {
-			return lanes[i].PortStart < lanes[j].PortStart
-		}
-		return lanes[i].WorktreePath < lanes[j].WorktreePath
-	})
 	return lanes, nil
 }
 
-// WithNamedLock acquires a cross-process advisory file lock under
-// <registryDir>/locks/<slug>.lock, executes fn while holding the lock,
-// and always releases the lock on return or panic.
-// A timeout <= 0 performs a single non-blocking attempt.
+// ReadSnapshot reads and parses the registry directly without acquiring the
+// cross-process write lock, returning sorted cloned lanes. Missing registries
+// return an empty non-nil slice. Transient read/JSON errors during concurrent
+// atomic renames are retried briefly.
+func (s *Store) ReadSnapshot() ([]Lane, error) {
+	var lastErr error
+	for attempt := 0; attempt < snapshotMaxRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(snapshotRetryDelay)
+		}
+		data, err := os.ReadFile(s.path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return []Lane{}, nil
+			}
+			lastErr = fmt.Errorf("registry: read %s: %w", s.path, err)
+			continue
+		}
+		reg, err := parseRegistry(data, s.path)
+		if err != nil {
+			if errors.Is(err, errUnsupportedVersion) {
+				return nil, err
+			}
+			lastErr = err
+			continue
+		}
+		return sortedLanes(reg.Lanes), nil
+	}
+	return nil, lastErr
+}
+
+// WithNamedLockContext acquires a cross-process advisory file lock under
+// <registryDir>/locks/<slug>-<sha256[:8]>.lock honoring ctx and timeout,
+// executes fn while holding the lock, and always releases the lock on return
+// or panic. A timeout <= 0 performs a single non-blocking attempt.
+func (s *Store) WithNamedLockContext(ctx context.Context, name string, timeout time.Duration, fn func() error) error {
+	sum := sha256.Sum256([]byte(name))
+	lockName := fmt.Sprintf("%s-%s.lock", Slugify(name), hex.EncodeToString(sum[:4]))
+	lockPath := filepath.Join(filepath.Dir(s.path), "locks", lockName)
+	return fsutil.WithFileLock(ctx, lockPath, timeout, fn)
+}
+
+// WithNamedLock acquires a named lock using context.Background().
 func (s *Store) WithNamedLock(name string, timeout time.Duration, fn func() error) error {
-	lockPath := filepath.Join(filepath.Dir(s.path), "locks", Slugify(name)+".lock")
-	return s.withFileLock(lockPath, timeout, fn)
+	return s.WithNamedLockContext(context.Background(), name, timeout, fn)
 }
 
 func (s *Store) lockPath() string {
 	return s.path + ".lock"
 }
 
-func (s *Store) withFileLock(lockPath string, timeout time.Duration, fn func() error) (retErr error) {
-	if fn == nil {
-		return errors.New("registry: lock callback must not be nil")
+func (s *Store) exists() (bool, error) {
+	_, err := os.Stat(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return fmt.Errorf("registry: create lock directory: %w", err)
-	}
-	unlock, err := acquireFileLock(lockPath, timeout)
 	if err != nil {
-		return err
+		return false, fmt.Errorf("registry: stat %s: %w", s.path, err)
 	}
-	defer func() {
-		if uerr := unlock(); uerr != nil {
-			if retErr == nil {
-				retErr = uerr
-			} else {
-				retErr = errors.Join(retErr, uerr)
-			}
-		}
-	}()
-	return fn()
+	return true, nil
 }
+
+var errUnsupportedVersion = errors.New("unsupported schema version")
 
 func (s *Store) loadLocked() (Registry, error) {
 	data, err := os.ReadFile(s.path)
@@ -485,17 +655,20 @@ func (s *Store) loadLocked() (Registry, error) {
 		}
 		return Registry{}, fmt.Errorf("registry: read %s: %w", s.path, err)
 	}
+	return parseRegistry(data, s.path)
+}
 
+func parseRegistry(data []byte, path string) (Registry, error) {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return Registry{}, fmt.Errorf("registry: parse %s: expected JSON object, got null", s.path)
+		return Registry{}, fmt.Errorf("registry: parse %s: expected JSON object, got null", path)
 	}
 
 	var reg Registry
 	if err := json.Unmarshal(data, &reg); err != nil {
-		return Registry{}, fmt.Errorf("registry: parse %s: %w", s.path, err)
+		return Registry{}, fmt.Errorf("registry: parse %s: %w", path, err)
 	}
 	if reg.Version != 0 && reg.Version != SchemaVersion {
-		return Registry{}, fmt.Errorf("registry: unsupported schema version %d in %s (expected %d)", reg.Version, s.path, SchemaVersion)
+		return Registry{}, fmt.Errorf("registry: %w %d in %s (expected %d)", errUnsupportedVersion, reg.Version, path, SchemaVersion)
 	}
 	reg.Version = SchemaVersion
 	if reg.Lanes == nil {
@@ -504,15 +677,24 @@ func (s *Store) loadLocked() (Registry, error) {
 	return reg, nil
 }
 
+func sortedLanes(lanesMap map[string]Lane) []Lane {
+	lanes := make([]Lane, 0, len(lanesMap))
+	for _, lane := range lanesMap {
+		lanes = append(lanes, cloneLane(lane))
+	}
+	sort.Slice(lanes, func(i, j int) bool {
+		if lanes[i].PortStart != lanes[j].PortStart {
+			return lanes[i].PortStart < lanes[j].PortStart
+		}
+		return lanes[i].WorktreePath < lanes[j].WorktreePath
+	})
+	return lanes
+}
+
 func (s *Store) saveAtomicLocked(reg Registry) error {
 	reg.Version = SchemaVersion
 	if reg.Lanes == nil {
 		reg.Lanes = make(map[string]Lane)
-	}
-
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("registry: create directory %s: %w", dir, err)
 	}
 
 	payload, err := json.MarshalIndent(reg, "", "  ")
@@ -521,42 +703,8 @@ func (s *Store) saveAtomicLocked(reg Registry) error {
 	}
 	payload = append(payload, '\n')
 
-	tmp, err := os.CreateTemp(dir, ".registry-*.tmp")
-	if err != nil {
-		return fmt.Errorf("registry: create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("registry: chmod temp file: %w", err)
-	}
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("registry: write temp file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("registry: sync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("registry: close temp file: %w", err)
-	}
-	if err := os.Rename(tmpName, s.path); err != nil {
-		return fmt.Errorf("registry: replace %s: %w", s.path, err)
-	}
-	committed = true
-
-	// Best-effort directory fsync for rename durability on POSIX filesystems.
-	if df, err := os.Open(dir); err == nil {
-		_ = df.Sync()
-		_ = df.Close()
+	if err := fsutil.WriteFileAtomic(s.path, payload, 0o600); err != nil {
+		return fmt.Errorf("registry: %w", err)
 	}
 	return nil
 }
@@ -590,13 +738,35 @@ func overlapsAny(start, end int, lanes map[string]Lane, excludeKey string) bool 
 	return false
 }
 
+func hasIPv6Loopback() bool {
+	ipv6ProbeOnce.Do(func() {
+		ln, err := net.Listen("tcp6", "[::1]:0")
+		if err == nil {
+			ipv6Loopback = true
+			_ = ln.Close()
+		}
+	})
+	return ipv6Loopback
+}
+
 func rangePortsAvailable(start, end int) bool {
+	checkIPv6 := hasIPv6Loopback()
 	for port := start; port <= end; port++ {
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			return false
 		}
 		_ = ln.Close()
+		if checkIPv6 {
+			ln6, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port))
+			if err != nil {
+				if isAddrInUse(err) {
+					return false
+				}
+				continue
+			}
+			_ = ln6.Close()
+		}
 	}
 	return true
 }
@@ -611,6 +781,14 @@ func resolveProxyPort() (int, error) {
 		return 0, fmt.Errorf("registry: invalid TREELANE_PROXY_PORT %q (expected 1-65535)", raw)
 	}
 	return p, nil
+}
+
+func urlHostname(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if u, err := url.Parse(trimmed); err == nil && u.Hostname() != "" {
+		return strings.ToLower(u.Hostname())
+	}
+	return strings.ToLower(trimmed)
 }
 
 func formatLaneURL(branchSlug, repoSlug string, proxyPort int) string {
@@ -631,19 +809,20 @@ func resolveChromeOffset(offset, width int) (int, error) {
 	return offset, nil
 }
 
-func canonicalPath(p string) (string, error) {
-	if strings.TrimSpace(p) == "" {
-		return "", errors.New("registry: worktree path must not be empty")
+func shortWorktreeHash(wtPath string) string {
+	sum := sha256.Sum256([]byte(wtPath))
+	return hex.EncodeToString(sum[:3])
+}
+
+func appendHashSuffix(base, suffix string, sep rune, maxLen int) string {
+	maxBase := maxLen - 1 - len(suffix)
+	if len(base) > maxBase {
+		base = strings.TrimRight(base[:maxBase], string(sep))
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", fmt.Errorf("registry: resolve absolute path %q: %w", p, err)
+	if base == "" {
+		return suffix
 	}
-	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved), nil
-	}
-	return abs, nil
+	return base + string(sep) + suffix
 }
 
 func makeLaneID(repoSlug, branchSlug, wtPath string) string {
@@ -653,9 +832,6 @@ func makeLaneID(repoSlug, branchSlug, wtPath string) string {
 
 func cloneLane(in Lane) Lane {
 	out := in
-	if in.PIDs != nil {
-		out.PIDs = make([]int, len(in.PIDs))
-		copy(out.PIDs, in.PIDs)
-	}
+	out.PIDs = slices.Clone(in.PIDs)
 	return out
 }

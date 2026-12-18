@@ -4,11 +4,15 @@ package envmerge
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/koshou9/treelane/internal/fsutil"
 )
 
 const (
@@ -73,52 +77,53 @@ func MergeVars(path string, vars []KV) error {
 		}
 	}
 
-	info, err := os.Stat(path)
+	canonicalPath, err := fsutil.CanonicalPath(path)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("envmerge: stat %s: %w", path, err)
+		return fmt.Errorf("envmerge: canonicalize %s: %w", path, err)
+	}
+
+	return fsutil.WithFileLock(context.Background(), fsutil.TempLockPath("treelane-env", canonicalPath), 15*time.Second, func() error {
+		data, perm, exists, err := readFileWithPerm(path)
+		if err != nil {
+			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return fmt.Errorf("envmerge: create parent dir for %s: %w", path, err)
+		if !exists {
+			content := []byte(FormatBlock(vars, "\n"))
+			if err := fsutil.WriteFileAtomic(path, content, 0o600); err != nil {
+				return fmt.Errorf("envmerge: %w", err)
+			}
+			return nil
 		}
-		content := []byte(FormatBlock(vars, "\n"))
-		return writeFileAtomic(path, content, 0o600)
-	}
-	if info.IsDir() {
-		return fmt.Errorf("envmerge: %s is a directory", path)
-	}
 
-	perm := info.Mode().Perm()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("envmerge: read %s: %w", path, err)
-	}
+		eol := detectEOL(data)
+		lines := scanLines(data)
+		beginIdx, endIdx, found, err := locateManagedBlock(data, lines)
+		if err != nil {
+			return fmt.Errorf("envmerge: %s: %w", path, err)
+		}
 
-	eol := detectEOL(data)
-	lines := scanLines(data)
-	beginIdx, endIdx, found, err := locateManagedBlock(data, lines)
-	if err != nil {
-		return fmt.Errorf("envmerge: %s: %w", path, err)
-	}
+		block := FormatBlock(vars, eol)
+		var out []byte
+		if found {
+			prefix := data[:lines[beginIdx].start]
+			suffix := data[lines[endIdx].end:]
+			out = make([]byte, 0, len(prefix)+len(block)+len(suffix))
+			out = append(out, prefix...)
+			out = append(out, block...)
+			out = append(out, suffix...)
+		} else {
+			sep := appendSeparator(data, lines, eol)
+			out = make([]byte, 0, len(data)+len(sep)+len(block))
+			out = append(out, data...)
+			out = append(out, sep...)
+			out = append(out, block...)
+		}
 
-	block := FormatBlock(vars, eol)
-	var out []byte
-	if found {
-		prefix := data[:lines[beginIdx].start]
-		suffix := data[lines[endIdx].end:]
-		out = make([]byte, 0, len(prefix)+len(block)+len(suffix))
-		out = append(out, prefix...)
-		out = append(out, block...)
-		out = append(out, suffix...)
-	} else {
-		sep := appendSeparator(data, lines, eol)
-		out = make([]byte, 0, len(data)+len(sep)+len(block))
-		out = append(out, data...)
-		out = append(out, sep...)
-		out = append(out, block...)
-	}
-
-	return writeFileAtomic(path, out, perm)
+		if err := fsutil.WriteFileAtomic(path, out, perm); err != nil {
+			return fmt.Errorf("envmerge: %w", err)
+		}
+		return nil
+	})
 }
 
 // RemoveBlock atomically removes only the treelane-managed block (and the
@@ -130,50 +135,76 @@ func RemoveBlock(path string) (bool, error) {
 		return false, errors.New("envmerge: path cannot be empty")
 	}
 
-	info, err := os.Stat(path)
+	canonicalPath, err := fsutil.CanonicalPath(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+		return false, fmt.Errorf("envmerge: canonicalize %s: %w", path, err)
+	}
+
+	var removed bool
+	err = fsutil.WithFileLock(context.Background(), fsutil.TempLockPath("treelane-env", canonicalPath), 15*time.Second, func() error {
+		data, perm, exists, err := readFileWithPerm(path)
+		if err != nil || !exists {
+			return err
 		}
-		return false, fmt.Errorf("envmerge: stat %s: %w", path, err)
-	}
-	if info.IsDir() {
-		return false, fmt.Errorf("envmerge: %s is a directory", path)
-	}
 
-	perm := info.Mode().Perm()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false, fmt.Errorf("envmerge: read %s: %w", path, err)
-	}
-
-	lines := scanLines(data)
-	beginIdx, endIdx, found, err := locateManagedBlock(data, lines)
-	if err != nil {
-		return false, fmt.Errorf("envmerge: %s: %w", path, err)
-	}
-	if !found {
-		return false, nil
-	}
-
-	cutStart := lines[beginIdx].start
-	if beginIdx > 1 {
-		prev := lines[beginIdx-1]
-		// Only remove a truly empty blank line added as a separator before the block.
-		if prev.start == prev.textEnd {
-			cutStart = prev.start
+		lines := scanLines(data)
+		beginIdx, endIdx, found, err := locateManagedBlock(data, lines)
+		if err != nil {
+			return fmt.Errorf("envmerge: %s: %w", path, err)
 		}
-	}
-	cutEnd := lines[endIdx].end
+		if !found {
+			return nil
+		}
 
-	out := make([]byte, 0, cutStart+(len(data)-cutEnd))
-	out = append(out, data[:cutStart]...)
-	out = append(out, data[cutEnd:]...)
+		cutStart := lines[beginIdx].start
+		if beginIdx > 1 {
+			prev := lines[beginIdx-1]
+			// Only remove a truly empty blank line added as a separator before the block.
+			if prev.start == prev.textEnd {
+				cutStart = prev.start
+			}
+		}
+		cutEnd := lines[endIdx].end
 
-	if err := writeFileAtomic(path, out, perm); err != nil {
+		out := make([]byte, 0, cutStart+(len(data)-cutEnd))
+		out = append(out, data[:cutStart]...)
+		out = append(out, data[cutEnd:]...)
+
+		if err := fsutil.WriteFileAtomic(path, out, perm); err != nil {
+			return fmt.Errorf("envmerge: %w", err)
+		}
+		removed = true
+		return nil
+	})
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return removed, nil
+}
+
+func readFileWithPerm(path string) ([]byte, os.FileMode, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, fmt.Errorf("envmerge: open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("envmerge: stat %s: %w", path, err)
+	}
+	if info.IsDir() {
+		return nil, 0, false, fmt.Errorf("envmerge: %s is a directory", path)
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("envmerge: read %s: %w", path, err)
+	}
+	return data, info.Mode().Perm(), true, nil
 }
 
 func scanLines(data []byte) []lineSpan {
@@ -276,40 +307,4 @@ func appendSeparator(data []byte, lines []lineSpan, eol string) string {
 		return ""
 	}
 	return eol
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".treelane-env-*")
-	if err != nil {
-		return fmt.Errorf("envmerge: create temp file in %s: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("envmerge: chmod temp file %s: %w", tmpName, err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("envmerge: write temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("envmerge: sync temp file %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("envmerge: close temp file %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("envmerge: rename %s to %s: %w", tmpName, path, err)
-	}
-	cleanup = false
-	return nil
 }

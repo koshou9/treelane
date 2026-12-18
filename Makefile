@@ -26,10 +26,11 @@ cross-check:
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64; do \
 		goos=$${target%/*}; goarch=$${target#*/}; \
+		ext=""; [ "$$goos" = "windows" ] && ext=".exe"; \
 		echo "checking $$goos/$$goarch"; \
-		GOOS=$$goos GOARCH=$$goarch CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o "$$tmp/treelane-$$goos-$$goarch" $(CMD) || exit 1; \
+		GOOS=$$goos GOARCH=$$goarch CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o "$$tmp/treelane-$$goos-$$goarch$$ext" $(CMD) || exit 1; \
 	done
-	GOOS=windows $(GO) vet ./...
+	GOOS=windows GOARCH=amd64 $(GO) vet ./...
 
 release:
 	./scripts/release.sh "$(VERSION)"

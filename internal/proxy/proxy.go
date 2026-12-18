@@ -69,6 +69,10 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 	return sw.w.Write(p)
 }
 
+type fileState struct {
+	info os.FileInfo
+}
+
 // Server routes incoming .localhost HTTP requests to registered treelane lanes.
 type Server struct {
 	store      *registry.Store
@@ -78,9 +82,10 @@ type Server struct {
 	transport  *http.Transport
 	listenPort atomic.Int32
 
-	mu         sync.RWMutex
-	cachedInfo os.FileInfo
-	snap       routeSnapshot
+	reloadMu    sync.Mutex
+	mu          sync.RWMutex
+	cachedState fileState
+	snap        routeSnapshot
 }
 
 // New constructs a Server with defaults applied for omitted Options fields.
@@ -108,8 +113,34 @@ func New(opts Options) *Server {
 	} else {
 		transport = &http.Transport{}
 	}
-	// Always dial loopback directly; never route 127.0.0.1 upstreams through HTTP_PROXY.
+	// Always dial loopback directly; never route loopback upstreams through HTTP_PROXY.
 	transport.Proxy = nil
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 32
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || host != "127.0.0.1" {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err == nil {
+			return conn, nil
+		}
+		if !isConnRefused(err) {
+			return nil, err
+		}
+		fallbackCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		v6Conn, v6Err := dialer.DialContext(fallbackCtx, "tcp6", net.JoinHostPort("::1", port))
+		if v6Err == nil {
+			return v6Conn, nil
+		}
+		return nil, err
+	}
 
 	s := &Server{
 		store:     store,
@@ -161,6 +192,7 @@ func (s *Server) ListenAndServe(ctx context.Context, onReady func(addr string)) 
 	httpSrv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		ErrorLog:          s.errorLog,
 		// No WriteTimeout so SSE streams and WebSocket connections stay open.
 	}
@@ -288,47 +320,58 @@ func (s *Server) serveUnknownHost(w http.ResponseWriter, normalizedHost, rawHost
 
 func (s *Server) snapshot() (routeSnapshot, error) {
 	path := s.store.Path()
-	info, err := os.Stat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return routeSnapshot{}, fmt.Errorf("proxy: stat registry %s: %w", path, err)
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		info = nil
+	state, err := statRegistry(path)
+	if err != nil {
+		return routeSnapshot{}, err
 	}
 
 	s.mu.RLock()
-	if sameFileState(s.cachedInfo, info) {
+	if sameFileState(s.cachedState, state) {
 		snap := s.snap
 		s.mu.RUnlock()
 		return snap, nil
 	}
 	s.mu.RUnlock()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
 
-	cur, err := os.Stat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return routeSnapshot{}, fmt.Errorf("proxy: stat registry %s: %w", path, err)
+	cur, err := statRegistry(path)
+	if err != nil {
+		return routeSnapshot{}, err
 	}
-	if errors.Is(err, os.ErrNotExist) {
-		cur = nil
+
+	s.mu.RLock()
+	if sameFileState(s.cachedState, cur) {
+		snap := s.snap
+		s.mu.RUnlock()
+		return snap, nil
 	}
-	if sameFileState(s.cachedInfo, cur) {
-		return s.snap, nil
-	}
-	if cur == nil {
-		s.cachedInfo = nil
+	s.mu.RUnlock()
+
+	if cur.info == nil {
+		s.mu.Lock()
+		s.cachedState = fileState{}
 		s.snap = routeSnapshot{}
+		s.mu.Unlock()
 		return routeSnapshot{}, nil
 	}
-	return s.reloadLocked(cur)
+
+	snap, err := s.loadSnapshot()
+	if err != nil {
+		return routeSnapshot{}, err
+	}
+	s.mu.Lock()
+	s.cachedState = cur
+	s.snap = snap
+	s.mu.Unlock()
+	return snap, nil
 }
 
-func (s *Server) reloadLocked(info os.FileInfo) (routeSnapshot, error) {
-	lanes, err := s.store.List()
+func (s *Server) loadSnapshot() (routeSnapshot, error) {
+	lanes, err := s.store.ReadSnapshot()
 	if err != nil {
-		return routeSnapshot{}, fmt.Errorf("proxy: list lanes: %w", err)
+		return routeSnapshot{}, fmt.Errorf("proxy: read lanes: %w", err)
 	}
 
 	byHost := make(map[string]routeEntry, len(lanes))
@@ -346,7 +389,12 @@ func (s *Server) reloadLocked(info os.FileInfo) (routeSnapshot, error) {
 		if host == "" {
 			continue
 		}
+		if isBareLocalhost(host) {
+			s.logf("warning: skipping lane with bare localhost host %s (branch %q, port %d, worktree %s)\n", host, lane.Branch, lane.PortStart, lane.WorktreePath)
+			continue
+		}
 		if _, dup := byHost[host]; dup {
+			s.logf("warning: skipping lane with duplicate host %s (branch %q, port %d, worktree %s)\n", host, lane.Branch, lane.PortStart, lane.WorktreePath)
 			continue
 		}
 
@@ -380,13 +428,10 @@ func (s *Server) reloadLocked(info os.FileInfo) (routeSnapshot, error) {
 		return routes[i].Port < routes[j].Port
 	})
 
-	snap := routeSnapshot{
+	return routeSnapshot{
 		byHost: byHost,
 		routes: routes,
-	}
-	s.cachedInfo = info
-	s.snap = snap
-	return snap, nil
+	}, nil
 }
 
 func (s *Server) newReverseProxy(route Route, targetURL *url.URL) *httputil.ReverseProxy {
@@ -401,6 +446,9 @@ func (s *Server) newReverseProxy(route Route, targetURL *url.URL) *httputil.Reve
 		FlushInterval: -1,
 		ErrorLog:      s.errorLog,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
 			targetAddr := fmt.Sprintf("127.0.0.1:%d", route.Port)
 			s.logf("proxy error: host=%s branch=%s target=%s err=%v\n", route.Host, route.Branch, targetAddr, err)
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -427,10 +475,14 @@ func (s *Server) displayURL(routeHost, reqHost string) string {
 			port = strconv.Itoa(int(lp))
 		}
 	}
+	host := strings.TrimSuffix(strings.TrimPrefix(routeHost, "["), "]")
 	if port == "" || port == "80" {
-		return "http://" + routeHost
+		if strings.Contains(host, ":") {
+			return "http://[" + host + "]"
+		}
+		return "http://" + host
 	}
-	return "http://" + net.JoinHostPort(routeHost, port)
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func (s *Server) writeTextIndex(w http.ResponseWriter, reqHost string, routes []Route) {
@@ -531,16 +583,29 @@ func writeJSONRoutes(w http.ResponseWriter, routes []Route) {
 	_, _ = w.Write(payload)
 }
 
-func sameFileState(prev, cur os.FileInfo) bool {
-	if prev == nil && cur == nil {
+func statRegistry(path string) (fileState, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileState{}, nil
+		}
+		return fileState{}, fmt.Errorf("proxy: stat registry %s: %w", path, err)
+	}
+	// Eagerly populate Windows file identity before any later os.Rename replaces path.
+	_ = os.SameFile(info, info)
+	return fileState{info: info}, nil
+}
+
+func sameFileState(prev, cur fileState) bool {
+	if prev.info == nil && cur.info == nil {
 		return true
 	}
-	if prev == nil || cur == nil {
+	if prev.info == nil || cur.info == nil {
 		return false
 	}
-	return os.SameFile(prev, cur) &&
-		prev.Size() == cur.Size() &&
-		prev.ModTime().Equal(cur.ModTime())
+	return os.SameFile(prev.info, cur.info) &&
+		prev.info.Size() == cur.info.Size() &&
+		prev.info.ModTime().Equal(cur.info.ModTime())
 }
 
 func normalizeHost(raw string) string {
@@ -560,10 +625,19 @@ func normalizeHost(raw string) string {
 
 func extractPort(raw string) string {
 	h := strings.TrimSpace(raw)
-	if _, port, err := net.SplitHostPort(h); err == nil {
-		return port
+	_, port, err := net.SplitHostPort(h)
+	if err != nil || port == "" {
+		return ""
 	}
-	return ""
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return ""
+		}
+	}
+	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+		return ""
+	}
+	return port
 }
 
 func isBareLocalhost(host string) bool {

@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -46,8 +48,10 @@ func TestMergeVarsCreatesMissingFileWith0600(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat failed: %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("expected perm 0600, got %04o", got)
+	if runtime.GOOS != "windows" {
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("expected perm 0600, got %04o", got)
+		}
 	}
 
 	data, err := os.ReadFile(path)
@@ -113,8 +117,10 @@ func TestMergeVarsTenIterationsByteExactPreservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iteration %d stat failed: %v", i, err)
 		}
-		if gotPerm := info.Mode().Perm(); gotPerm != 0o600 {
-			t.Fatalf("iteration %d expected perm 0600, got %04o", i, gotPerm)
+		if runtime.GOOS != "windows" {
+			if gotPerm := info.Mode().Perm(); gotPerm != 0o600 {
+				t.Fatalf("iteration %d expected perm 0600, got %04o", i, gotPerm)
+			}
 		}
 	}
 
@@ -139,8 +145,10 @@ func TestMergeVarsPreservesPermissions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat %04o failed: %v", perm, err)
 		}
-		if got := info.Mode().Perm(); got != perm {
-			t.Fatalf("expected perm %04o preserved, got %04o", perm, got)
+		if runtime.GOOS != "windows" {
+			if got := info.Mode().Perm(); got != perm {
+				t.Fatalf("expected perm %04o preserved, got %04o", perm, got)
+			}
 		}
 	}
 }
@@ -394,8 +402,10 @@ func TestRemoveBlockRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat failed: %v", err)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("expected 0600 preserved, got %04o", info.Mode().Perm())
+		if runtime.GOOS != "windows" {
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("expected 0600 preserved, got %04o", info.Mode().Perm())
+			}
 		}
 	})
 
@@ -554,6 +564,74 @@ func TestDetect(t *testing.T) {
 	})
 }
 
+func TestConcurrentMergeVarsAndRemoveBlock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env.local")
+	prefix := "SECRET=keep-me\nAPI_KEY=\"abc+def\"\n"
+	if err := os.WriteFile(path, []byte(prefix), 0o600); err != nil {
+		t.Fatalf("seed write failed: %v", err)
+	}
+
+	const workers = 10
+	const iters = 10
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iters)
+
+	for w := 0; w < workers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if (w+i)%3 == 0 {
+					if _, err := RemoveBlock(path); err != nil {
+						errs <- fmt.Errorf("worker %d iter %d RemoveBlock: %w", w, i, err)
+						return
+					}
+					continue
+				}
+				vars := []KV{
+					{Key: "PORT", Value: fmt.Sprintf("%d", 4100+w*10+i)},
+					{Key: "TREELANE_WORKER", Value: fmt.Sprintf("%d", w)},
+				}
+				if err := MergeVars(path, vars); err != nil {
+					errs <- fmt.Errorf("worker %d iter %d MergeVars: %w", w, i, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent op failed: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read after concurrent ops failed: %v", err)
+	}
+	if !strings.HasPrefix(string(data), prefix) {
+		t.Fatalf("prefix corrupted:\ngot:  %q\nwant prefix: %q", string(data), prefix)
+	}
+	// Verify markers are either absent or cleanly paired.
+	if _, _, _, err := locateManagedBlock(data, scanLines(data)); err != nil {
+		t.Fatalf("corrupted managed block after concurrent ops: %v\ncontent: %q", err, string(data))
+	}
+
+	if _, err := RemoveBlock(path); err != nil {
+		t.Fatalf("final RemoveBlock failed: %v", err)
+	}
+	final, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("final read failed: %v", err)
+	}
+	if string(final) != prefix {
+		t.Fatalf("final content mismatch:\ngot:  %q\nwant: %q", string(final), prefix)
+	}
+	assertNoTempFiles(t, dir)
+}
+
 func writeFixture(t *testing.T, root, rel, content string) {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
@@ -572,8 +650,9 @@ func assertNoTempFiles(t *testing.T, dir string) {
 		t.Fatalf("readdir %s: %v", dir, err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".treelane-env-") {
-			t.Fatalf("leftover temp file found: %s", e.Name())
+		name := e.Name()
+		if strings.HasPrefix(name, ".treelane-env-") || (strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".tmp")) {
+			t.Fatalf("leftover temp file found: %s", name)
 		}
 	}
 }

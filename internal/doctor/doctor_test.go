@@ -3,10 +3,14 @@ package doctor
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/koshou9/treelane/internal/fsutil"
 	"github.com/koshou9/treelane/internal/registry"
 )
 
@@ -81,10 +85,10 @@ func TestScanStaleLaneFixAndChromeSafety(t *testing.T) {
 		t.Fatalf("chrome dir still exists: err=%v", err)
 	}
 
-	// Path-traversal check for safeChromeDir.
+	// Path-traversal check for fsutil.SafeChromeDir.
 	for _, bad := range []string{"", ".", "..", "../escape", "a/b", `a\b`} {
-		if _, ok := safeChromeDir(stateDir, bad); ok {
-			t.Fatalf("safeChromeDir accepted unsafe slug %q", bad)
+		if _, ok := fsutil.SafeChromeDir(stateDir, bad); ok {
+			t.Fatalf("SafeChromeDir accepted unsafe slug %q", bad)
 		}
 	}
 
@@ -280,4 +284,374 @@ func TestScanGitIndexLocksAndLinkedWorktree(t *testing.T) {
 	if _, err := os.Stat(freshLock); err != nil {
 		t.Fatalf("freshLock was erroneously removed: %v", err)
 	}
+}
+
+func TestScanOrphanPIDFixAndRetainSemantics(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix signal semantics")
+	}
+
+	t.Run("KillOrphans false retains lane and chrome dir", func(t *testing.T) {
+		stateDir := t.TempDir()
+		store := registry.Open(filepath.Join(stateDir, "registry.json"))
+		wt := t.TempDir()
+		lane, err := store.Allocate(registry.AllocateRequest{
+			RepoRoot:     t.TempDir(),
+			RepoName:     "app",
+			WorktreePath: wt,
+			Branch:       "feat/keep-orphan",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chromeDir := filepath.Join(stateDir, "chrome", lane.Slug)
+		if err := os.MkdirAll(chromeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const fakePID = 999999
+		if err := store.UpdatePIDs(wt, []int{fakePID}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := Scan(Options{
+			Store:       store,
+			Fix:         true,
+			KillOrphans: false,
+			ProbePID:    func(pid int) bool { return pid == fakePID },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Fixed != 0 || rep.Failed != 0 {
+			t.Fatalf("unexpected report counts: %+v", rep)
+		}
+		if _, ok, err := store.Get(wt); err != nil || !ok {
+			t.Fatalf("lane was released despite live orphan: ok=%v err=%v", ok, err)
+		}
+		if _, err := os.Stat(chromeDir); err != nil {
+			t.Fatalf("chrome dir removed despite live orphan: %v", err)
+		}
+	})
+
+	t.Run("failed terminatePID increments Failed and retains lane and chrome dir", func(t *testing.T) {
+		stateDir := t.TempDir()
+		store := registry.Open(filepath.Join(stateDir, "registry.json"))
+		wt := t.TempDir()
+		lane, err := store.Allocate(registry.AllocateRequest{
+			RepoRoot:     t.TempDir(),
+			RepoName:     "app",
+			WorktreePath: wt,
+			Branch:       "feat/protected-pid",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chromeDir := filepath.Join(stateDir, "chrome", lane.Slug)
+		if err := os.MkdirAll(chromeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdatePIDs(wt, []int{1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := Scan(Options{
+			Store:       store,
+			Fix:         true,
+			KillOrphans: true,
+			ProbePID:    func(pid int) bool { return pid == 1 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 1 || rep.Fixed != 0 {
+			t.Fatalf("unexpected report counts: %+v", rep)
+		}
+		if _, ok, err := store.Get(wt); err != nil || !ok {
+			t.Fatalf("lane was released after failed terminatePID: ok=%v err=%v", ok, err)
+		}
+		if _, err := os.Stat(chromeDir); err != nil {
+			t.Fatalf("chrome dir removed after failed terminatePID: %v", err)
+		}
+	})
+
+	t.Run("Fix and KillOrphans terminates real child and releases lane", func(t *testing.T) {
+		cmd := exec.Command("sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start sleep: %v", err)
+		}
+		// Reap the child asynchronously so SIGTERM transitions it out of zombie
+		// state and kill(pid, 0) observes ESRCH within the grace window.
+		reaped := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(reaped)
+		}()
+		t.Cleanup(func() {
+			select {
+			case <-reaped:
+			default:
+				_ = cmd.Process.Kill()
+				<-reaped
+			}
+		})
+
+		stateDir := t.TempDir()
+		store := registry.Open(filepath.Join(stateDir, "registry.json"))
+		wt := t.TempDir()
+		lane, err := store.Allocate(registry.AllocateRequest{
+			RepoRoot:     t.TempDir(),
+			RepoName:     "app",
+			WorktreePath: wt,
+			Branch:       "feat/kill-orphan",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chromeDir := filepath.Join(stateDir, "chrome", lane.Slug)
+		if err := os.MkdirAll(chromeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdatePIDs(wt, []int{cmd.Process.Pid}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := Scan(Options{Store: store, Fix: true, KillOrphans: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 0 || rep.Fixed != 2 {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+		if _, ok, err := store.Get(wt); err != nil || ok {
+			t.Fatalf("lane should be released after orphan killed: ok=%v err=%v", ok, err)
+		}
+		if _, err := os.Stat(chromeDir); !os.IsNotExist(err) {
+			t.Fatalf("chrome dir should be removed after orphan killed: err=%v", err)
+		}
+	})
+
+	t.Run("PID 1 self ppid guard", func(t *testing.T) {
+		if !ProbeSupported() {
+			t.Fatal("expected ProbeSupported() true on unix")
+		}
+		if defaultProbePID(0) {
+			t.Error("defaultProbePID(0) = true, want false")
+		}
+		for _, pid := range []int{os.Getpid(), os.Getppid()} {
+			if !defaultProbePID(pid) {
+				t.Errorf("defaultProbePID(%d) = false, want true for live PID", pid)
+			}
+		}
+		for _, pid := range []int{0, 1, os.Getpid(), os.Getppid()} {
+			if err := terminatePID(pid); err == nil {
+				t.Errorf("terminatePID(%d) expected refusal error, got nil", pid)
+			}
+		}
+
+		// doctor --fix retains lanes with live protected PIDs without mocking ProbePID.
+		stateDir := t.TempDir()
+		store := registry.Open(filepath.Join(stateDir, "registry.json"))
+		wt := t.TempDir()
+		lane, err := store.Allocate(registry.AllocateRequest{
+			RepoRoot:     t.TempDir(),
+			RepoName:     "app",
+			WorktreePath: wt,
+			Branch:       "feat/live-self",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chromeDir := filepath.Join(stateDir, "chrome", lane.Slug)
+		if err := os.MkdirAll(chromeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdatePIDs(wt, []int{os.Getpid()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := Scan(Options{Store: store, Fix: true, KillOrphans: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 1 || rep.Fixed != 0 {
+			t.Fatalf("unexpected report counts: %+v", rep)
+		}
+		if _, ok, err := store.Get(wt); err != nil || !ok {
+			t.Fatalf("lane was released despite live protected PID: ok=%v err=%v", ok, err)
+		}
+		if _, err := os.Stat(chromeDir); err != nil {
+			t.Fatalf("chrome dir removed despite live protected PID: %v", err)
+		}
+	})
+
+	t.Run("grace poll retains lane when process ignores SIGTERM", func(t *testing.T) {
+		origTimeout := orphanGraceTimeout
+		orphanGraceTimeout = 60 * time.Millisecond
+		t.Cleanup(func() { orphanGraceTimeout = origTimeout })
+
+		cmd := exec.Command("sh", "-c", `trap "" TERM; read _`)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start stubborn process: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = stdin.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+
+		stateDir := t.TempDir()
+		store := registry.Open(filepath.Join(stateDir, "registry.json"))
+		wt := t.TempDir()
+		lane, err := store.Allocate(registry.AllocateRequest{
+			RepoRoot:     t.TempDir(),
+			RepoName:     "app",
+			WorktreePath: wt,
+			Branch:       "feat/ignore-term",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chromeDir := filepath.Join(stateDir, "chrome", lane.Slug)
+		if err := os.MkdirAll(chromeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdatePIDs(wt, []int{cmd.Process.Pid}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := Scan(Options{Store: store, Fix: true, KillOrphans: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 1 || rep.Fixed != 0 {
+			t.Fatalf("expected Failed=1 Fixed=0 when process ignores SIGTERM, got %+v", rep)
+		}
+		if _, ok, err := store.Get(wt); err != nil || !ok {
+			t.Fatalf("lane was released while process remained alive: ok=%v err=%v", ok, err)
+		}
+		if _, err := os.Stat(chromeDir); err != nil {
+			t.Fatalf("chrome dir removed while process remained alive: %v", err)
+		}
+	})
+}
+
+func TestScanPrunePIDsPreservesConcurrentlyAddedPID(t *testing.T) {
+	store := registry.Open(filepath.Join(t.TempDir(), "registry.json"))
+	wt := t.TempDir()
+	if _, err := store.Allocate(registry.AllocateRequest{
+		RepoRoot:     wt,
+		RepoName:     "app",
+		WorktreePath: wt,
+		Branch:       "main",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdatePIDs(wt, []int{111, 222}); err != nil {
+		t.Fatal(err)
+	}
+
+	added := false
+	probe := func(pid int) bool {
+		if !added {
+			added = true
+			if err := store.UpdatePIDs(wt, []int{111, 222, 444}); err != nil {
+				t.Errorf("concurrent UpdatePIDs failed: %v", err)
+			}
+		}
+		return pid != 111
+	}
+	rep, err := Scan(Options{Store: store, Fix: true, ProbePID: probe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Fixed != 1 {
+		t.Fatalf("Fixed = %d, want 1: %+v", rep.Fixed, rep)
+	}
+	lane, ok, err := store.Get(wt)
+	if err != nil || !ok {
+		t.Fatalf("Get failed: ok=%v err=%v", ok, err)
+	}
+	want := []int{222, 444}
+	if !reflect.DeepEqual(lane.PIDs, want) {
+		t.Fatalf("remaining PIDs = %v, want %v", lane.PIDs, want)
+	}
+}
+
+func TestScanIndexLockConcurrentChangeAndDisappearNotFailed(t *testing.T) {
+	setupRepoWithStaleLock := func(t *testing.T) (string, string) {
+		t.Helper()
+		repoRoot := t.TempDir()
+		repoGit := filepath.Join(repoRoot, ".git")
+		if err := os.MkdirAll(repoGit, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(repoGit, "index.lock")
+		if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-10 * time.Minute)
+		if err := os.Chtimes(lockPath, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		return repoRoot, lockPath
+	}
+
+	t.Run("disappears before re-stat", func(t *testing.T) {
+		repoRoot, lockPath := setupRepoWithStaleLock(t)
+		origHook := beforeRemoveStaleLock
+		beforeRemoveStaleLock = func(p string) {
+			if p == lockPath {
+				_ = os.Remove(p)
+			}
+		}
+		t.Cleanup(func() { beforeRemoveStaleLock = origHook })
+
+		rep, err := Scan(Options{RepoRoot: repoRoot, Fix: true, LockStaleAge: 5 * time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 0 || rep.Fixed != 0 {
+			t.Fatalf("expected Failed=0 Fixed=0 for disappeared index.lock, got %+v", rep)
+		}
+	})
+
+	t.Run("changes before re-stat", func(t *testing.T) {
+		repoRoot, lockPath := setupRepoWithStaleLock(t)
+		origHook := beforeRemoveStaleLock
+		beforeRemoveStaleLock = func(p string) {
+			if p == lockPath {
+				_ = os.WriteFile(p, []byte("new-lock"), 0o600)
+			}
+		}
+		t.Cleanup(func() { beforeRemoveStaleLock = origHook })
+
+		rep, err := Scan(Options{RepoRoot: repoRoot, Fix: true, LockStaleAge: 5 * time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 0 || rep.Fixed != 0 {
+			t.Fatalf("expected Failed=0 Fixed=0 for changed index.lock, got %+v", rep)
+		}
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Fatalf("new lock file was erroneously removed: %v", err)
+		}
+	})
 }
