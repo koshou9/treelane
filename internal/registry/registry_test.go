@@ -892,3 +892,144 @@ func TestReadSnapshotWithoutWriteLock(t *testing.T) {
 			snap[0].WorktreePath, snap[1].WorktreePath, l1.WorktreePath, l2.WorktreePath)
 	}
 }
+
+func TestAllocateCrossProxyPortHostnameCollision(t *testing.T) {
+	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+	wt1 := t.TempDir()
+	wt2 := t.TempDir()
+
+	t.Setenv("TREELANE_PROXY_PORT", "4080")
+	l1, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt1,
+		RepoName:     "my-app",
+		Branch:       "feat/user-auth",
+	})
+	if err != nil {
+		t.Fatalf("Allocate wt1: %v", err)
+	}
+
+	t.Setenv("TREELANE_PROXY_PORT", "9090")
+	l2, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt2,
+		RepoName:     "my-app",
+		Branch:       "feat/user_auth",
+	})
+	if err != nil {
+		t.Fatalf("Allocate wt2: %v", err)
+	}
+
+	if strings.EqualFold(urlHostname(l1.URL), urlHostname(l2.URL)) {
+		t.Fatalf("expected distinct hostnames across proxy ports, got %q and %q", l1.URL, l2.URL)
+	}
+	if l2.URL != formatLaneURL(l2.Slug, "my-app", 9090) {
+		t.Fatalf("unexpected l2 URL %q for slug %q", l2.URL, l2.Slug)
+	}
+}
+
+func TestAllocateResyncPreservesHashedIdentityAfterSiblingRelease(t *testing.T) {
+	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+	wt1 := t.TempDir()
+	wt2 := t.TempDir()
+
+	if _, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt1,
+		RepoName:     "my-app",
+		Branch:       "feat/user-auth",
+	}); err != nil {
+		t.Fatalf("Allocate wt1: %v", err)
+	}
+	l2First, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt2,
+		RepoName:     "my-app",
+		Branch:       "feat/user_auth",
+	})
+	if err != nil {
+		t.Fatalf("Allocate wt2: %v", err)
+	}
+	if l2First.Slug == "feat-user-auth" || l2First.DBName == "my_app_feat_user_auth" {
+		t.Fatalf("expected colliding wt2 to receive hashed slug/db, got %+v", l2First)
+	}
+
+	if removed, err := store.Release(wt1); err != nil || !removed {
+		t.Fatalf("Release wt1 = (%v, %v), want (true, nil)", removed, err)
+	}
+
+	l2Resync, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt2,
+		RepoName:     "my-app",
+		Branch:       "feat/user_auth",
+	})
+	if err != nil {
+		t.Fatalf("re-Allocate wt2: %v", err)
+	}
+	if l2Resync.Slug != l2First.Slug || l2Resync.URL != l2First.URL || l2Resync.DBName != l2First.DBName {
+		t.Fatalf("re-sync flipped hashed identity:\n got: slug=%q url=%q db=%q\nwant: slug=%q url=%q db=%q",
+			l2Resync.Slug, l2Resync.URL, l2Resync.DBName,
+			l2First.Slug, l2First.URL, l2First.DBName)
+	}
+}
+
+func TestReleaseIf(t *testing.T) {
+	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+	wt := t.TempDir()
+	wtMissing := t.TempDir()
+
+	// Missing registry returns zero Lane and false.
+	lane, removed, err := store.ReleaseIf(wtMissing, func(Lane) bool {
+		t.Fatal("shouldRelease must not run for missing registry")
+		return true
+	})
+	if err != nil || removed || lane.WorktreePath != "" {
+		t.Fatalf("ReleaseIf(missing registry) = (%+v, %v, %v)", lane, removed, err)
+	}
+
+	created, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt,
+		RepoName:     "app",
+		Branch:       "feat/cond",
+	})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	if err := store.UpdatePIDs(wt, []int{4242}); err != nil {
+		t.Fatalf("UpdatePIDs: %v", err)
+	}
+
+	// Missing lane in existing registry.
+	lane, removed, err = store.ReleaseIf(wtMissing, func(Lane) bool {
+		t.Fatal("shouldRelease must not run for missing lane")
+		return true
+	})
+	if err != nil || removed || lane.WorktreePath != "" {
+		t.Fatalf("ReleaseIf(missing lane) = (%+v, %v, %v)", lane, removed, err)
+	}
+
+	// Conditional keep leaves entry intact and isolates returned copy from callback mutation.
+	kept, removed, err := store.ReleaseIf(wt, func(l Lane) bool {
+		l.PIDs[0] = 9999
+		return false
+	})
+	if err != nil || removed {
+		t.Fatalf("ReleaseIf(keep) = (removed=%v, err=%v), want (false, nil)", removed, err)
+	}
+	if kept.WorktreePath != created.WorktreePath || len(kept.PIDs) != 1 || kept.PIDs[0] != 4242 {
+		t.Fatalf("ReleaseIf(keep) returned unexpected lane: %+v", kept)
+	}
+	if _, ok, err := store.Get(wt); err != nil || !ok {
+		t.Fatalf("lane should still exist after ReleaseIf(keep): ok=%v err=%v", ok, err)
+	}
+
+	// Conditional release deletes entry atomically and returns removed lane.
+	deleted, removed, err := store.ReleaseIf(wt, func(l Lane) bool {
+		return len(l.PIDs) == 1 && l.PIDs[0] == 4242
+	})
+	if err != nil || !removed {
+		t.Fatalf("ReleaseIf(remove) = (removed=%v, err=%v), want (true, nil)", removed, err)
+	}
+	if deleted.WorktreePath != created.WorktreePath || deleted.Slug != created.Slug {
+		t.Fatalf("ReleaseIf(remove) returned unexpected lane: %+v", deleted)
+	}
+	if _, ok, err := store.Get(wt); err != nil || ok {
+		t.Fatalf("lane should be absent after ReleaseIf(remove): ok=%v err=%v", ok, err)
+	}
+}

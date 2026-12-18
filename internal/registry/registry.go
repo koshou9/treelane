@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -323,34 +324,64 @@ func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
 			return err
 		}
 
+		existing, exists := reg.Lanes[wtPath]
+
+		hostCollides := func(candidateURL string) bool {
+			host := urlHostname(candidateURL)
+			for key, other := range reg.Lanes {
+				if key == wtPath || other.WorktreePath == wtPath {
+					continue
+				}
+				if strings.EqualFold(urlHostname(other.URL), host) {
+					return true
+				}
+			}
+			return false
+		}
+		dbNameCollides := func(candidateDB string) bool {
+			for key, other := range reg.Lanes {
+				if key == wtPath || other.WorktreePath == wtPath {
+					continue
+				}
+				if other.DBName == candidateDB {
+					return true
+				}
+			}
+			return false
+		}
+
+		suffix := shortWorktreeHash(wtPath)
+		hashedSlug := appendHashSuffix(branchSlug, suffix, '-', maxDNSLabelLen)
+		hashedURL := formatLaneURL(hashedSlug, repoSlug, proxyPort)
+
 		laneSlug := branchSlug
 		laneURL := baseURL
-		laneDBName := baseDBName
-		var urlCollides, dbCollides bool
-		for key, other := range reg.Lanes {
-			if key == wtPath || other.WorktreePath == wtPath {
-				continue
-			}
-			if strings.EqualFold(other.URL, laneURL) {
-				urlCollides = true
-			}
-			if other.DBName == laneDBName {
-				dbCollides = true
-			}
-		}
-		if urlCollides || dbCollides {
-			suffix := shortWorktreeHash(wtPath)
-			if urlCollides {
-				laneSlug = appendHashSuffix(branchSlug, suffix, '-', maxDNSLabelLen)
+		if exists && existing.Slug == hashedSlug && !hostCollides(hashedURL) {
+			laneSlug = hashedSlug
+			laneURL = hashedURL
+		} else if hostCollides(laneURL) {
+			laneSlug = hashedSlug
+			laneURL = hashedURL
+			for i := 1; hostCollides(laneURL); i++ {
+				nextSuffix := shortWorktreeHash(wtPath + strconv.Itoa(i))
+				laneSlug = appendHashSuffix(branchSlug, nextSuffix, '-', maxDNSLabelLen)
 				laneURL = formatLaneURL(laneSlug, repoSlug, proxyPort)
 			}
-			if dbCollides {
-				laneDBName = appendHashSuffix(baseDBName, suffix, '_', maxDBNameLen)
+		}
+
+		hashedDBName := appendHashSuffix(baseDBName, suffix, '_', maxDBNameLen)
+		laneDBName := baseDBName
+		if exists && existing.DBName == hashedDBName && !dbNameCollides(hashedDBName) {
+			laneDBName = hashedDBName
+		} else if dbNameCollides(laneDBName) {
+			laneDBName = hashedDBName
+			for i := 1; dbNameCollides(laneDBName); i++ {
+				nextSuffix := shortWorktreeHash(wtPath + strconv.Itoa(i))
+				laneDBName = appendHashSuffix(baseDBName, nextSuffix, '_', maxDBNameLen)
 			}
 		}
 
 		now := time.Now().UTC()
-		existing, exists := reg.Lanes[wtPath]
 
 		width := req.PortWidth
 		if width <= 0 {
@@ -436,28 +467,36 @@ func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
 	return allocated, nil
 }
 
-// Release removes the lane registered for worktreePath atomically.
-// It returns (true, nil) if removed, or (false, nil) if not present.
-func (s *Store) Release(worktreePath string) (bool, error) {
+// ReleaseIf conditionally removes the lane registered for worktreePath under the
+// registry lock. If the lane does not exist, it returns (Lane{}, false, nil).
+// If shouldRelease returns false, it keeps the lane and returns (lane, false, nil).
+// Otherwise it deletes the entry atomically and returns (lane, true, nil).
+func (s *Store) ReleaseIf(worktreePath string, shouldRelease func(Lane) bool) (Lane, bool, error) {
 	wtPath, err := fsutil.CanonicalPath(worktreePath)
 	if err != nil {
-		return false, err
+		return Lane{}, false, err
 	}
 	ok, err := s.exists()
 	if err != nil {
-		return false, err
+		return Lane{}, false, err
 	}
 	if !ok {
-		return false, nil
+		return Lane{}, false, nil
 	}
 
+	var target Lane
 	removed := false
 	err = fsutil.WithFileLock(context.Background(), s.lockPath(), s.lockTimeout, func() error {
 		reg, err := s.loadLocked()
 		if err != nil {
 			return err
 		}
-		if _, ok := reg.Lanes[wtPath]; !ok {
+		lane, ok := reg.Lanes[wtPath]
+		if !ok {
+			return nil
+		}
+		target = cloneLane(lane)
+		if shouldRelease != nil && !shouldRelease(cloneLane(lane)) {
 			return nil
 		}
 		delete(reg.Lanes, wtPath)
@@ -468,9 +507,16 @@ func (s *Store) Release(worktreePath string) (bool, error) {
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return Lane{}, false, err
 	}
-	return removed, nil
+	return target, removed, nil
+}
+
+// Release removes the lane registered for worktreePath atomically.
+// It returns (true, nil) if removed, or (false, nil) if not present.
+func (s *Store) Release(worktreePath string) (bool, error) {
+	_, removed, err := s.ReleaseIf(worktreePath, nil)
+	return removed, err
 }
 
 // Get retrieves the lane entry for worktreePath.
@@ -714,7 +760,10 @@ func rangePortsAvailable(start, end int) bool {
 		if checkIPv6 {
 			ln6, err := net.Listen("tcp6", fmt.Sprintf("[::1]:%d", port))
 			if err != nil {
-				return false
+				if isAddrInUse(err) {
+					return false
+				}
+				continue
 			}
 			_ = ln6.Close()
 		}
@@ -732,6 +781,14 @@ func resolveProxyPort() (int, error) {
 		return 0, fmt.Errorf("registry: invalid TREELANE_PROXY_PORT %q (expected 1-65535)", raw)
 	}
 	return p, nil
+}
+
+func urlHostname(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if u, err := url.Parse(trimmed); err == nil && u.Hostname() != "" {
+		return strings.ToLower(u.Hostname())
+	}
+	return strings.ToLower(trimmed)
 }
 
 func formatLaneURL(branchSlug, repoSlug string, proxyPort int) string {

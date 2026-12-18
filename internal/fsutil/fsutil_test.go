@@ -3,6 +3,7 @@ package fsutil
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -67,6 +68,30 @@ func TestCanonicalPath(t *testing.T) {
 		}
 		if after != before {
 			t.Fatalf("CanonicalPath after delete = %q, want %q", after, before)
+		}
+	})
+
+	t.Run("returns error on symlink loop", func(t *testing.T) {
+		base := t.TempDir()
+		loopA := filepath.Join(base, "a")
+		loopB := filepath.Join(base, "b")
+		if err := os.Symlink(loopB, loopA); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation unavailable: %v", err)
+			}
+			t.Fatalf("symlink a->b: %v", err)
+		}
+		if err := os.Symlink(loopA, loopB); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation unavailable: %v", err)
+			}
+			t.Fatalf("symlink b->a: %v", err)
+		}
+		if _, err := CanonicalPath(loopA); err == nil {
+			t.Fatalf("CanonicalPath(loopA) expected error, got nil")
+		}
+		if _, err := CanonicalPath(filepath.Join(loopA, "missing-leaf")); err == nil {
+			t.Fatalf("CanonicalPath(loopA/missing-leaf) expected error, got nil")
 		}
 	})
 }
@@ -158,6 +183,78 @@ func TestSafeChromeDir(t *testing.T) {
 	}
 }
 
+func TestRemoveSafeChromeDir(t *testing.T) {
+	stateDir := t.TempDir()
+	chromeBase := filepath.Join(stateDir, "chrome")
+	if err := os.MkdirAll(chromeBase, 0o700); err != nil {
+		t.Fatalf("mkdir chromeBase: %v", err)
+	}
+
+	// Removes real directory.
+	realDir := filepath.Join(chromeBase, "app-real")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatalf("mkdir realDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "profile"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	removed, err := RemoveSafeChromeDir(stateDir, "app-real")
+	if err != nil || !removed {
+		t.Fatalf("RemoveSafeChromeDir(real) = (%v, %v), want (true, nil)", removed, err)
+	}
+	if _, err := os.Lstat(realDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected realDir to be removed, lstat err = %v", err)
+	}
+
+	// Ignores missing directory.
+	removed, err = RemoveSafeChromeDir(stateDir, "does-not-exist")
+	if err != nil || removed {
+		t.Fatalf("RemoveSafeChromeDir(missing) = (%v, %v), want (false, nil)", removed, err)
+	}
+
+	// Refuses traversal slug.
+	removed, err = RemoveSafeChromeDir(stateDir, "../escape")
+	if err != nil || removed {
+		t.Fatalf("RemoveSafeChromeDir(traversal) = (%v, %v), want (false, nil)", removed, err)
+	}
+
+	// Refuses regular file.
+	regFile := filepath.Join(chromeBase, "not-a-dir")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write regFile: %v", err)
+	}
+	removed, err = RemoveSafeChromeDir(stateDir, "not-a-dir")
+	if err != nil || removed {
+		t.Fatalf("RemoveSafeChromeDir(file) = (%v, %v), want (false, nil)", removed, err)
+	}
+	if _, err := os.Lstat(regFile); err != nil {
+		t.Fatalf("regFile should remain intact: %v", err)
+	}
+
+	// Refuses symlink and keeps target intact.
+	outside := filepath.Join(t.TempDir(), "keep-me")
+	if err := os.Mkdir(outside, 0o700); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	linkPath := filepath.Join(chromeBase, "sym-lane")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		t.Fatalf("symlink: %v", err)
+	}
+	removed, err = RemoveSafeChromeDir(stateDir, "sym-lane")
+	if err != nil || removed {
+		t.Fatalf("RemoveSafeChromeDir(symlink) = (%v, %v), want (false, nil)", removed, err)
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("symlink target should remain intact: %v", err)
+	}
+	if _, err := os.Lstat(linkPath); err != nil {
+		t.Fatalf("symlink entry should remain intact: %v", err)
+	}
+}
+
 func TestTempLockPath(t *testing.T) {
 	a := TempLockPath("treelane", "key-a")
 	b := TempLockPath("treelane", "key-b")
@@ -171,8 +268,53 @@ func TestTempLockPath(t *testing.T) {
 	if !strings.HasPrefix(filepath.Base(a), "treelane-") || !strings.HasSuffix(a, ".lock") {
 		t.Fatalf("unexpected TempLockPath format: %q", a)
 	}
-	if filepath.Dir(a) != filepath.Clean(os.TempDir()) {
-		t.Fatalf("TempLockPath dir = %q, want %q", filepath.Dir(a), filepath.Clean(os.TempDir()))
+	wantDir := filepath.Clean(os.TempDir())
+	if runtime.GOOS != "windows" {
+		wantDir = filepath.Join(os.TempDir(), fmt.Sprintf("treelane-locks-%d", os.Getuid()))
+	}
+	if filepath.Dir(a) != wantDir {
+		t.Fatalf("TempLockPath dir = %q, want %q", filepath.Dir(a), wantDir)
+	}
+}
+
+func TestAcquireFileLockUnixSecurity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix-only test")
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(target, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	linkLock := filepath.Join(dir, "planted.lock")
+	if err := os.Symlink(target, linkLock); err != nil {
+		t.Fatalf("symlink lock: %v", err)
+	}
+	if _, err := AcquireFileLock(context.Background(), linkLock, 0); err == nil {
+		t.Fatalf("AcquireFileLock followed symlink lockfile")
+	}
+
+	// Ensure TempLockPath directory is created with 0700 and owned by current uid.
+	uniqueKey := fmt.Sprintf("fsutil-test-%d-%d", os.Getpid(), time.Now().UnixNano())
+	tempLock := TempLockPath("treelane-test", uniqueKey)
+	t.Cleanup(func() { _ = os.Remove(tempLock) })
+	unlock, err := AcquireFileLock(context.Background(), tempLock, time.Second)
+	if err != nil {
+		t.Fatalf("AcquireFileLock(TempLockPath): %v", err)
+	}
+	if err := unlock(); err != nil {
+		t.Fatalf("unlock(TempLockPath): %v", err)
+	}
+	info, err := os.Lstat(filepath.Dir(tempLock))
+	if err != nil {
+		t.Fatalf("lstat tempLockDir: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		t.Fatalf("tempLockDir is not a real directory: mode=%v", info.Mode())
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("tempLockDir perm = %o, want 0700", perm)
 	}
 }
 

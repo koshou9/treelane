@@ -31,6 +31,10 @@ var (
 	procUnlockFileEx = modKernel32.NewProc("UnlockFileEx")
 )
 
+func tempLockDir() string {
+	return os.TempDir()
+}
+
 // AcquireFileLock obtains an exclusive advisory lock using Windows LockFileEx
 // with LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY and a retry loop
 // honoring ctx and timeout. The OS releases the lock automatically on process
@@ -51,17 +55,7 @@ func AcquireFileLock(ctx context.Context, lockPath string, timeout time.Duration
 		return nil, fmt.Errorf("open lockfile %s: %w", lockPath, err)
 	}
 
-	var deadline time.Time
-	if timeout > 0 {
-		deadline = time.Now().Add(timeout)
-	}
-
-	for {
-		if err := ctx.Err(); err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-
+	unlock, err := acquireFileLockLoop(ctx, lockPath, timeout, func() (func() error, bool, error) {
 		var ol syscall.Overlapped
 		r1, _, callErr := procLockFileEx.Call(
 			f.Fd(),
@@ -89,37 +83,18 @@ func AcquireFileLock(ctx context.Context, lockPath string, timeout time.Duration
 				}
 				closeErr := f.Close()
 				return errors.Join(unlockErr, closeErr)
-			}, nil
+			}, false, nil
 		}
-		if !errors.Is(callErr, errLockViolation) {
-			_ = f.Close()
-			return nil, fmt.Errorf("lock %s: %w", lockPath, callErr)
+		if errors.Is(callErr, errLockViolation) {
+			return nil, true, callErr
 		}
-
-		if timeout <= 0 {
-			_ = f.Close()
-			return nil, fmt.Errorf("lock %s is busy", lockPath)
-		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			_ = f.Close()
-			return nil, fmt.Errorf("timed out acquiring lock %s after %s", lockPath, timeout)
-		}
-		sleep := lockPollInterval
-		if sleep > remaining {
-			sleep = remaining
-		}
-		timer := time.NewTimer(sleep)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			_ = f.Close()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
+		return nil, false, fmt.Errorf("lock %s: %w", lockPath, callErr)
+	})
+	if err != nil {
+		_ = f.Close()
+		return nil, err
 	}
+	return unlock, nil
 }
 
 func renameAtomic(src, dst string) error {

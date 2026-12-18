@@ -32,7 +32,7 @@ func CanonicalPath(p string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return filepath.Clean(resolved), nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return abs, nil
+		return "", fmt.Errorf("resolve symlinks %q: %w", abs, err)
 	}
 
 	cur := abs
@@ -51,7 +51,7 @@ func CanonicalPath(p string) (string, error) {
 			parts = append(parts, suffix...)
 			return filepath.Clean(filepath.Join(parts...)), nil
 		} else if !errors.Is(err, os.ErrNotExist) {
-			break
+			return "", fmt.Errorf("resolve symlinks %q: %w", cur, err)
 		}
 	}
 	return abs, nil
@@ -127,14 +127,82 @@ func SafeChromeDir(stateDir, slug string) (string, bool) {
 	return target, true
 }
 
-// TempLockPath returns a deterministic lockfile path in os.TempDir() for prefix and key.
+// RemoveSafeChromeDir removes <stateDir>/chrome/<slug> only when slug passes
+// SafeChromeDir and the target is an existing non-symlink directory.
+func RemoveSafeChromeDir(stateDir, slug string) (bool, error) {
+	dir, ok := SafeChromeDir(stateDir, slug)
+	if !ok {
+		return false, nil
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat chrome dir %s: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, nil
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return false, fmt.Errorf("remove chrome dir %s: %w", dir, err)
+	}
+	return true, nil
+}
+
+// TempLockPath returns a deterministic lockfile path for prefix and key inside
+// the platform temp lock directory (a per-UID 0700 directory on Unix, os.TempDir() on Windows).
 func TempLockPath(prefix, key string) string {
 	cleanPrefix := strings.TrimSpace(prefix)
 	if cleanPrefix == "" {
 		cleanPrefix = "treelane"
 	}
 	sum := sha256.Sum256([]byte(key))
-	return filepath.Join(os.TempDir(), cleanPrefix+"-"+hex.EncodeToString(sum[:8])+".lock")
+	return filepath.Join(tempLockDir(), cleanPrefix+"-"+hex.EncodeToString(sum[:8])+".lock")
+}
+
+func acquireFileLockLoop(
+	ctx context.Context,
+	lockPath string,
+	timeout time.Duration,
+	tryAcquire func() (func() error, bool, error),
+) (func() error, error) {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		unlock, retry, err := tryAcquire()
+		if err == nil {
+			return unlock, nil
+		}
+		if !retry {
+			return nil, err
+		}
+		if timeout <= 0 {
+			return nil, fmt.Errorf("lock %s is busy", lockPath)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("timed out acquiring lock %s after %s", lockPath, timeout)
+		}
+		sleep := lockPollInterval
+		if sleep > remaining {
+			sleep = remaining
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // WithFileLock acquires an exclusive advisory lock at lockPath, runs fn,
