@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -62,7 +63,7 @@ func TestInstallClaudePreserveAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %o, want 0600", info.Mode().Perm())
 	}
 
@@ -282,6 +283,106 @@ func TestInstallWorktrunk(t *testing.T) {
 		}
 	})
 
+	t.Run("dotted top-level hooks appends hooks.pre-start", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			orig string
+			want string
+		}{
+			{
+				name: "simple dotted",
+				orig: "hooks.post-switch = \"echo hi\"\n",
+				want: "hooks.post-switch = \"echo hi\"\nhooks.pre-start = \"treelane sync --quiet\"\n",
+			},
+			{
+				name: "before another table",
+				orig: "hooks.post-switch = \"echo hi\"\n\n[other]\nfoo = \"bar\"\n",
+				want: "hooks.post-switch = \"echo hi\"\nhooks.pre-start = \"treelane sync --quiet\"\n\n[other]\nfoo = \"bar\"\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				cfg := filepath.Join(dir, ".config", "wt.toml")
+				if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cfg, []byte(tc.orig), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				res, err := Install(dir, "worktrunk")
+				if err != nil {
+					t.Fatalf("Install worktrunk: %v", err)
+				}
+				if res.Action != "updated" {
+					t.Fatalf("action = %q, want updated", res.Action)
+				}
+				got, err := os.ReadFile(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != tc.want {
+					t.Fatalf("got:\n%q\nwant:\n%q", got, tc.want)
+				}
+				if strings.Contains(string(got), "[hooks]") {
+					t.Fatalf("should not insert [hooks] header for dotted hooks style:\n%s", got)
+				}
+				res2, err := Install(dir, "worktrunk")
+				if err != nil || res2.Action != "unchanged" {
+					t.Fatalf("second Install = %+v, err=%v; want unchanged", res2, err)
+				}
+			})
+		}
+	})
+
+	t.Run("multiline pre-start literals", func(t *testing.T) {
+		unchangedCases := []struct {
+			name string
+			orig string
+		}{
+			{
+				name: "basic multiline with treelane sync",
+				orig: "[hooks]\npre-start = \"\"\"\nnpm ci\ntreelane sync --quiet\n\"\"\"\n",
+			},
+			{
+				name: "dotted literal multiline with treelane sync",
+				orig: "hooks.pre-start = '''\nnpm ci\ntreelane sync --quiet\n'''\n",
+			},
+		}
+		for _, tc := range unchangedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				cfg := filepath.Join(dir, ".config", "wt.toml")
+				if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cfg, []byte(tc.orig), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				res, err := Install(dir, "worktrunk")
+				if err != nil || res.Action != "unchanged" {
+					t.Fatalf("expected unchanged for %s, got res=%+v err=%v", tc.name, res, err)
+				}
+			})
+		}
+
+		conflictOrig := "[hooks]\npre-start = \"\"\"\nnpm ci\necho hi\n\"\"\"\n"
+		dir := t.TempDir()
+		cfg := filepath.Join(dir, ".config", "wt.toml")
+		if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg, []byte(conflictOrig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Install(dir, "worktrunk"); err == nil {
+			t.Fatal("expected conflict error for multiline pre-start without treelane sync")
+		}
+		got, _ := os.ReadFile(cfg)
+		if string(got) != conflictOrig {
+			t.Fatalf("conflicting multiline file was modified:\ngot:  %q\nwant: %q", got, conflictOrig)
+		}
+	})
+
 	t.Run("detects conflicting TOML forms and echo false match", func(t *testing.T) {
 		conflicts := []struct {
 			name string
@@ -406,7 +507,7 @@ func TestClaudeCreateAndRemove(t *testing.T) {
 
 	var stderr bytes.Buffer
 	var gotPath, gotBranch string
-	in := strings.NewReader(`{"name":"Feat Auth!","cwd":"` + repo + `"}`)
+	in := strings.NewReader(`{"name":"Feat Auth!","cwd":` + mustQuote(repo) + `}`)
 	wtPath, err := ClaudeCreate(in, &stderr, func(worktreePath, branch string) error {
 		gotPath = worktreePath
 		gotBranch = branch
@@ -446,8 +547,12 @@ func TestClaudeCreateAndRemove(t *testing.T) {
 	}
 
 	// Refuse removing main repo checkout and protected paths.
+	rootPath := "/"
+	if runtime.GOOS == "windows" {
+		rootPath = filepath.VolumeName(t.TempDir()) + `\`
+	}
 	removedCalled := false
-	for _, badPath := range []string{repo, "/"} {
+	for _, badPath := range []string{repo, rootPath} {
 		err := ClaudeRemove(strings.NewReader(`{"worktree_path":`+mustQuote(badPath)+`}`), &stderr, func(string) error {
 			removedCalled = true
 			return nil
@@ -602,6 +707,85 @@ func TestClaudeCreateLinkedWorktreeRollbackAndSymlink(t *testing.T) {
 	if onRemoveCalled {
 		t.Fatal("onRemove must not run when git worktree remove fails")
 	}
+}
+
+func TestClaudeBareAndSeparateGitDir(t *testing.T) {
+	t.Run("rejects bare repo", func(t *testing.T) {
+		bareDir := filepath.Join(t.TempDir(), "repo.git")
+		cmd := exec.Command("git", "init", "--bare", bareDir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init --bare failed: %v\n%s", err, out)
+		}
+		var stderr bytes.Buffer
+		if _, err := ClaudeCreate(strings.NewReader(`{"name":"feat","cwd":`+mustQuote(bareDir)+`}`), &stderr, nil); err == nil {
+			t.Fatal("expected ClaudeCreate to reject bare repository")
+		}
+	})
+
+	t.Run("supports separate-git-dir repo", func(t *testing.T) {
+		base := t.TempDir()
+		workDir := filepath.Join(base, "work")
+		gitDir := filepath.Join(base, "external-gitdir")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) {
+			t.Helper()
+			c := exec.Command("git", args...)
+			c.Dir = workDir
+			c.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, out)
+			}
+		}
+		run("init", "-b", "main", "--separate-git-dir", gitDir)
+		if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("add", "README.md")
+		run("commit", "-m", "initial")
+
+		resolvedWork, err := filepath.EvalSymlinks(workDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolvedWork = filepath.Clean(resolvedWork)
+
+		var stderr bytes.Buffer
+		wtPath, err := ClaudeCreate(strings.NewReader(`{"name":"sep-wt","cwd":`+mustQuote(resolvedWork)+`}`), &stderr, nil)
+		if err != nil {
+			t.Fatalf("ClaudeCreate separate-git-dir failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		wantWT := filepath.Join(resolvedWork, ".claude", "worktrees", "sep-wt")
+		if !pathsEqual(wtPath, wantWT) {
+			t.Fatalf("wtPath = %q, want %q", wtPath, wantWT)
+		}
+
+		// Also create from inside the linked worktree of the separate-git-dir repo.
+		wtPath2, err := ClaudeCreate(strings.NewReader(`{"name":"sep-wt2","cwd":`+mustQuote(wtPath)+`}`), &stderr, nil)
+		if err != nil {
+			t.Fatalf("ClaudeCreate from linked worktree of separate-git-dir failed: %v", err)
+		}
+		wantWT2 := filepath.Join(resolvedWork, ".claude", "worktrees", "sep-wt2")
+		if !pathsEqual(wtPath2, wantWT2) {
+			t.Fatalf("wtPath2 = %q, want %q", wtPath2, wantWT2)
+		}
+
+		// Remove both cleanly.
+		for _, p := range []string{wtPath, wtPath2} {
+			if err := ClaudeRemove(strings.NewReader(`{"worktree_path":`+mustQuote(p)+`}`), &stderr, nil); err != nil {
+				t.Fatalf("ClaudeRemove(%q) failed: %v\nstderr:\n%s", p, err, stderr.String())
+			}
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("worktree %q still exists after remove: %v", p, err)
+			}
+		}
+	})
 }
 
 func mustQuote(s string) string {

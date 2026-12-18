@@ -385,9 +385,20 @@ func TestScanOrphanPIDFixAndRetainSemantics(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("start sleep: %v", err)
 		}
-		t.Cleanup(func() {
-			_ = cmd.Process.Kill()
+		// Reap the child asynchronously so SIGTERM transitions it out of zombie
+		// state and kill(pid, 0) observes ESRCH within the grace window.
+		reaped := make(chan struct{})
+		go func() {
 			_ = cmd.Wait()
+			close(reaped)
+		}()
+		t.Cleanup(func() {
+			select {
+			case <-reaped:
+			default:
+				_ = cmd.Process.Kill()
+				<-reaped
+			}
 		})
 
 		stateDir := t.TempDir()
@@ -432,13 +443,112 @@ func TestScanOrphanPIDFixAndRetainSemantics(t *testing.T) {
 		if !ProbeSupported() {
 			t.Fatal("expected ProbeSupported() true on unix")
 		}
-		for _, pid := range []int{0, 1, os.Getpid(), os.Getppid()} {
-			if defaultProbePID(pid) {
-				t.Errorf("defaultProbePID(%d) = true, want false", pid)
+		if defaultProbePID(0) {
+			t.Error("defaultProbePID(0) = true, want false")
+		}
+		for _, pid := range []int{os.Getpid(), os.Getppid()} {
+			if !defaultProbePID(pid) {
+				t.Errorf("defaultProbePID(%d) = false, want true for live PID", pid)
 			}
+		}
+		for _, pid := range []int{0, 1, os.Getpid(), os.Getppid()} {
 			if err := terminatePID(pid); err == nil {
 				t.Errorf("terminatePID(%d) expected refusal error, got nil", pid)
 			}
+		}
+
+		// doctor --fix retains lanes with live protected PIDs without mocking ProbePID.
+		stateDir := t.TempDir()
+		store := registry.Open(filepath.Join(stateDir, "registry.json"))
+		wt := t.TempDir()
+		lane, err := store.Allocate(registry.AllocateRequest{
+			RepoRoot:     t.TempDir(),
+			RepoName:     "app",
+			WorktreePath: wt,
+			Branch:       "feat/live-self",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chromeDir := filepath.Join(stateDir, "chrome", lane.Slug)
+		if err := os.MkdirAll(chromeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdatePIDs(wt, []int{os.Getpid()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := Scan(Options{Store: store, Fix: true, KillOrphans: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 1 || rep.Fixed != 0 {
+			t.Fatalf("unexpected report counts: %+v", rep)
+		}
+		if _, ok, err := store.Get(wt); err != nil || !ok {
+			t.Fatalf("lane was released despite live protected PID: ok=%v err=%v", ok, err)
+		}
+		if _, err := os.Stat(chromeDir); err != nil {
+			t.Fatalf("chrome dir removed despite live protected PID: %v", err)
+		}
+	})
+
+	t.Run("grace poll retains lane when process ignores SIGTERM", func(t *testing.T) {
+		origTimeout := orphanGraceTimeout
+		orphanGraceTimeout = 60 * time.Millisecond
+		t.Cleanup(func() { orphanGraceTimeout = origTimeout })
+
+		cmd := exec.Command("sh", "-c", `trap "" TERM; read _`)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start stubborn process: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = stdin.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+
+		stateDir := t.TempDir()
+		store := registry.Open(filepath.Join(stateDir, "registry.json"))
+		wt := t.TempDir()
+		lane, err := store.Allocate(registry.AllocateRequest{
+			RepoRoot:     t.TempDir(),
+			RepoName:     "app",
+			WorktreePath: wt,
+			Branch:       "feat/ignore-term",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chromeDir := filepath.Join(stateDir, "chrome", lane.Slug)
+		if err := os.MkdirAll(chromeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdatePIDs(wt, []int{cmd.Process.Pid}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(wt); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := Scan(Options{Store: store, Fix: true, KillOrphans: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 1 || rep.Fixed != 0 {
+			t.Fatalf("expected Failed=1 Fixed=0 when process ignores SIGTERM, got %+v", rep)
+		}
+		if _, ok, err := store.Get(wt); err != nil || !ok {
+			t.Fatalf("lane was released while process remained alive: ok=%v err=%v", ok, err)
+		}
+		if _, err := os.Stat(chromeDir); err != nil {
+			t.Fatalf("chrome dir removed while process remained alive: %v", err)
 		}
 	})
 }
@@ -483,4 +593,65 @@ func TestScanPrunePIDsPreservesConcurrentlyAddedPID(t *testing.T) {
 	if !reflect.DeepEqual(lane.PIDs, want) {
 		t.Fatalf("remaining PIDs = %v, want %v", lane.PIDs, want)
 	}
+}
+
+func TestScanIndexLockConcurrentChangeAndDisappearNotFailed(t *testing.T) {
+	setupRepoWithStaleLock := func(t *testing.T) (string, string) {
+		t.Helper()
+		repoRoot := t.TempDir()
+		repoGit := filepath.Join(repoRoot, ".git")
+		if err := os.MkdirAll(repoGit, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(repoGit, "index.lock")
+		if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-10 * time.Minute)
+		if err := os.Chtimes(lockPath, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		return repoRoot, lockPath
+	}
+
+	t.Run("disappears before re-stat", func(t *testing.T) {
+		repoRoot, lockPath := setupRepoWithStaleLock(t)
+		origHook := beforeRemoveStaleLock
+		beforeRemoveStaleLock = func(p string) {
+			if p == lockPath {
+				_ = os.Remove(p)
+			}
+		}
+		t.Cleanup(func() { beforeRemoveStaleLock = origHook })
+
+		rep, err := Scan(Options{RepoRoot: repoRoot, Fix: true, LockStaleAge: 5 * time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 0 || rep.Fixed != 0 {
+			t.Fatalf("expected Failed=0 Fixed=0 for disappeared index.lock, got %+v", rep)
+		}
+	})
+
+	t.Run("changes before re-stat", func(t *testing.T) {
+		repoRoot, lockPath := setupRepoWithStaleLock(t)
+		origHook := beforeRemoveStaleLock
+		beforeRemoveStaleLock = func(p string) {
+			if p == lockPath {
+				_ = os.WriteFile(p, []byte("new-lock"), 0o600)
+			}
+		}
+		t.Cleanup(func() { beforeRemoveStaleLock = origHook })
+
+		rep, err := Scan(Options{RepoRoot: repoRoot, Fix: true, LockStaleAge: 5 * time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed != 0 || rep.Fixed != 0 {
+			t.Fatalf("expected Failed=0 Fixed=0 for changed index.lock, got %+v", rep)
+		}
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Fatalf("new lock file was erroneously removed: %v", err)
+		}
+	})
 }

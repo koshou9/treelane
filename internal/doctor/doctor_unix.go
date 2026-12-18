@@ -12,10 +12,11 @@ import (
 const probeSupported = true
 
 func defaultProbePID(pid int) bool {
-	if pid <= 1 || pid == os.Getpid() || pid == os.Getppid() {
+	if pid <= 0 {
 		return false
 	}
-	return syscall.Kill(pid, 0) == nil
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 func terminatePID(pid int) error {

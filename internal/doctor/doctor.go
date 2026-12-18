@@ -14,7 +14,15 @@ import (
 	"github.com/koshou9/treelane/internal/registry"
 )
 
-const defaultLockStaleAge = 5 * time.Minute
+const (
+	defaultLockStaleAge = 5 * time.Minute
+	orphanPollInterval  = 25 * time.Millisecond
+)
+
+var (
+	orphanGraceTimeout    = 600 * time.Millisecond
+	beforeRemoveStaleLock func(lockPath string)
+)
 
 // Options configures a doctor scan and optional repairs.
 type Options struct {
@@ -102,10 +110,14 @@ func Scan(opts Options) (Report, error) {
 								f.Message = fmt.Sprintf("failed to terminate orphan pid %d: %v", pid, err)
 								report.Failed++
 								remainingOrphans++
-							} else {
+							} else if waitForPIDExit(probe, pid, orphanGraceTimeout) {
 								f.Fixed = true
 								f.Message = fmt.Sprintf("sent SIGTERM to orphan pid %d", pid)
 								report.Fixed++
+							} else {
+								f.Message = fmt.Sprintf("sent SIGTERM to orphan pid %d, but process remained alive after %s", pid, orphanGraceTimeout)
+								report.Failed++
+								remainingOrphans++
 							}
 						} else {
 							remainingOrphans++
@@ -133,24 +145,34 @@ func Scan(opts Options) (Report, error) {
 					if remainingOrphans > 0 {
 						f.Message = fmt.Sprintf("registered worktree no longer exists; keeping lane because %d orphan pid(s) remain running", remainingOrphans)
 					} else {
-						removed, err := opts.Store.Release(lane.WorktreePath)
+						removedLane, removed, err := opts.Store.ReleaseIf(lane.WorktreePath, func(latest registry.Lane) bool {
+							if _, lerr := os.Stat(latest.WorktreePath); !errors.Is(lerr, os.ErrNotExist) {
+								return false
+							}
+							if doProbe {
+								for _, pid := range latest.PIDs {
+									if pid > 0 && probe(pid) {
+										return false
+									}
+								}
+							}
+							return true
+						})
 						if err != nil {
 							return report, err
 						}
 						if removed {
 							f.Fixed = true
 							f.Message = "released stale lane"
-							if chromeDir, ok := fsutil.SafeChromeDir(stateDir, lane.Slug); ok {
-								if info, lerr := os.Lstat(chromeDir); lerr == nil && info.Mode()&os.ModeSymlink == 0 {
-									if rerr := os.RemoveAll(chromeDir); rerr == nil {
-										f.Message = "released stale lane and removed chrome dir"
-									} else {
-										f.Message = fmt.Sprintf("released stale lane (chrome cleanup failed: %v)", rerr)
-										report.Failed++
-									}
-								}
+							if chromeRemoved, rerr := fsutil.RemoveSafeChromeDir(stateDir, removedLane.Slug); rerr != nil {
+								f.Message = fmt.Sprintf("released stale lane (chrome cleanup failed: %v)", rerr)
+								report.Failed++
+							} else if chromeRemoved {
+								f.Message = "released stale lane and removed chrome dir"
 							}
 							report.Fixed++
+						} else {
+							f.Message = "registered worktree no longer exists; skipped release because lane changed during scan"
 						}
 					}
 				}
@@ -235,6 +257,9 @@ func Scan(opts Options) (Report, error) {
 			Message:  fmt.Sprintf("git index.lock is %s old (threshold %s)", age.Round(time.Second), staleAge),
 		}
 		if opts.Fix {
+			if beforeRemoveStaleLock != nil {
+				beforeRemoveStaleLock(lockPath)
+			}
 			cur, lerr := os.Lstat(lockPath)
 			if lerr != nil {
 				if errors.Is(lerr, os.ErrNotExist) {
@@ -244,10 +269,13 @@ func Scan(opts Options) (Report, error) {
 				report.Failed++
 			} else if !cur.Mode().IsRegular() || !cur.ModTime().Equal(info.ModTime()) || cur.Size() != info.Size() || time.Since(cur.ModTime()) <= staleAge {
 				f.Message = "skipped git index.lock: file changed during scan"
-				report.Failed++
 			} else if err := os.Remove(lockPath); err != nil {
-				f.Message = fmt.Sprintf("failed to remove stale git index.lock: %v", err)
-				report.Failed++
+				if errors.Is(err, os.ErrNotExist) {
+					f.Message = "skipped git index.lock: file disappeared before removal"
+				} else {
+					f.Message = fmt.Sprintf("failed to remove stale git index.lock: %v", err)
+					report.Failed++
+				}
 			} else {
 				f.Fixed = true
 				f.Message = fmt.Sprintf("removed stale git index.lock (%s old)", age.Round(time.Second))
@@ -258,6 +286,24 @@ func Scan(opts Options) (Report, error) {
 	}
 
 	return report, nil
+}
+
+func waitForPIDExit(probe func(int) bool, pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !probe(pid) {
+			return true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		wait := orphanPollInterval
+		if wait > remaining {
+			wait = remaining
+		}
+		time.Sleep(wait)
+	}
 }
 
 func resolveGitDir(dir string) string {
