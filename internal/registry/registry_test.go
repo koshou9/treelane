@@ -184,7 +184,10 @@ func TestAllocateConcurrent20(t *testing.T) {
 }
 
 func TestAllocateIdempotentPreservesPorts(t *testing.T) {
+	basePort := findFreeTestWindow(t, 20)
 	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+	store.portStart = basePort
+	store.portEnd = basePort + 19
 	wt := t.TempDir()
 
 	first, err := store.Allocate(AllocateRequest{

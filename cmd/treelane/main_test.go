@@ -928,9 +928,36 @@ func TestProxyEndToEnd(t *testing.T) {
 		t.Fatalf("expected .localhost host, got %q", laneHost)
 	}
 
-	backendLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", synced.Lane.PortStart))
+	if synced.Lane.PortStart < 4100 {
+		t.Fatalf("expected pool port >= 4100, got %d", synced.Lane.PortStart)
+	}
+
+	// Bind an ephemeral port to avoid colliding with parallel test packages using pool port 4100.
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen backend on lane port %d: %v", synced.Lane.PortStart, err)
+		t.Fatalf("listen backend on ephemeral port: %v", err)
+	}
+	backendPort := backendLn.Addr().(*net.TCPAddr).Port
+	regRaw, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatalf("read registry: %v", err)
+	}
+	var regMap map[string]any
+	if err := json.Unmarshal(regRaw, &regMap); err != nil {
+		t.Fatalf("parse registry: %v", err)
+	}
+	lanesMap := regMap["lanes"].(map[string]any)
+	for _, entry := range lanesMap {
+		lane := entry.(map[string]any)
+		lane["port_start"] = backendPort
+		lane["port_end"] = backendPort + 9
+	}
+	updatedReg, err := json.Marshal(regMap)
+	if err != nil {
+		t.Fatalf("marshal updated registry: %v", err)
+	}
+	if err := os.WriteFile(regPath, updatedReg, 0o600); err != nil {
+		t.Fatalf("write updated registry: %v", err)
 	}
 	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Backend", "treelane-test")
@@ -1040,7 +1067,7 @@ func TestProxyEndToEnd(t *testing.T) {
 	if len(routes) != 1 {
 		t.Fatalf("expected 1 route, got %d (%+v)", len(routes), routes)
 	}
-	if routes[0].Host != laneHost || routes[0].Port != synced.Lane.PortStart || routes[0].Branch != "feat/proxy-e2e" {
+	if routes[0].Host != laneHost || routes[0].Port != backendPort || routes[0].Branch != "feat/proxy-e2e" {
 		t.Fatalf("unexpected route: %+v", routes[0])
 	}
 
