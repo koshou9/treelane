@@ -5,7 +5,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/koshou9/treelane/internal/registry"
@@ -73,7 +71,6 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 
 type fileState struct {
 	info os.FileInfo
-	hash [sha256.Size]byte
 }
 
 // Server routes incoming .localhost HTTP requests to registered treelane lanes.
@@ -133,10 +130,12 @@ func New(opts Options) *Server {
 		if err == nil {
 			return conn, nil
 		}
-		if !errors.Is(err, syscall.ECONNREFUSED) {
+		if !isConnRefused(err) {
 			return nil, err
 		}
-		v6Conn, v6Err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("::1", port))
+		fallbackCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		v6Conn, v6Err := dialer.DialContext(fallbackCtx, "tcp6", net.JoinHostPort("::1", port))
 		if v6Err == nil {
 			return v6Conn, nil
 		}
@@ -585,26 +584,14 @@ func writeJSONRoutes(w http.ResponseWriter, routes []Route) {
 }
 
 func statRegistry(path string) (fileState, error) {
-	f, err := os.Open(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fileState{}, nil
 		}
 		return fileState{}, fmt.Errorf("proxy: stat registry %s: %w", path, err)
 	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return fileState{}, fmt.Errorf("proxy: stat registry %s: %w", path, err)
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return fileState{}, fmt.Errorf("proxy: hash registry %s: %w", path, err)
-	}
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	return fileState{info: info, hash: sum}, nil
+	return fileState{info: info}, nil
 }
 
 func sameFileState(prev, cur fileState) bool {
@@ -616,8 +603,7 @@ func sameFileState(prev, cur fileState) bool {
 	}
 	return os.SameFile(prev.info, cur.info) &&
 		prev.info.Size() == cur.info.Size() &&
-		prev.info.ModTime().Equal(cur.info.ModTime()) &&
-		prev.hash == cur.hash
+		prev.info.ModTime().Equal(cur.info.ModTime())
 }
 
 func normalizeHost(raw string) string {

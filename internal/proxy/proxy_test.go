@@ -14,8 +14,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1158,6 +1160,34 @@ func TestBareLocalhostHijackRejected(t *testing.T) {
 	}
 }
 
+func TestIsConnRefused(t *testing.T) {
+	if !isConnRefused(syscall.ECONNREFUSED) {
+		t.Errorf("isConnRefused(ECONNREFUSED) = false, want true")
+	}
+	wrapped := fmt.Errorf("dial tcp 127.0.0.1:4080: %w", syscall.ECONNREFUSED)
+	if !isConnRefused(wrapped) {
+		t.Errorf("isConnRefused(wrapped ECONNREFUSED) = false, want true")
+	}
+	opErr := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	if !isConnRefused(opErr) {
+		t.Errorf("isConnRefused(net.OpError{ECONNREFUSED}) = false, want true")
+	}
+	if runtime.GOOS == "windows" {
+		const wsaeConnRefused = syscall.Errno(10061)
+		if !isConnRefused(wsaeConnRefused) {
+			t.Errorf("isConnRefused(WSAECONNREFUSED) = false, want true")
+		}
+		if !isConnRefused(&net.OpError{Op: "dial", Net: "tcp", Err: wsaeConnRefused}) {
+			t.Errorf("isConnRefused(net.OpError{WSAECONNREFUSED}) = false, want true")
+		}
+	}
+	for _, err := range []error{nil, errors.New("other error"), context.DeadlineExceeded} {
+		if isConnRefused(err) {
+			t.Errorf("isConnRefused(%v) = true, want false", err)
+		}
+	}
+}
+
 func TestIPv6UpstreamFallback(t *testing.T) {
 	ln, err := net.Listen("tcp6", "[::1]:0")
 	if err != nil {
@@ -1254,27 +1284,27 @@ func TestSameSizeRapidRegistryUpdateDetected(t *testing.T) {
 		t.Fatalf("initial Routes() = %+v, want aaaa.hash.localhost", routes)
 	}
 
-	// Overwrite the same inode with identical byte length and preserved ModTime.
-	f, err := os.OpenFile(store.Path(), os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		t.Fatalf("open registry in place: %v", err)
+	// Atomically replace the registry file (temp file + rename, matching how
+	// treelane writes registry.json) with identical byte length and preserved ModTime.
+	tmpPath := filepath.Join(filepath.Dir(store.Path()), "registry.json.tmp")
+	if err := os.WriteFile(tmpPath, rawB, 0o600); err != nil {
+		t.Fatalf("write temp registry: %v", err)
 	}
-	if _, err := f.Write(rawB); err != nil {
-		_ = f.Close()
-		t.Fatalf("write rawB: %v", err)
+	if err := os.Chtimes(tmpPath, infoA.ModTime(), infoA.ModTime()); err != nil {
+		t.Fatalf("chtimes temp: %v", err)
 	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close rawB: %v", err)
-	}
-	if err := os.Chtimes(store.Path(), infoA.ModTime(), infoA.ModTime()); err != nil {
-		t.Fatalf("chtimes: %v", err)
+	if err := os.Rename(tmpPath, store.Path()); err != nil {
+		t.Fatalf("rename temp registry: %v", err)
 	}
 	infoB, err := os.Stat(store.Path())
 	if err != nil {
 		t.Fatalf("stat rawB: %v", err)
 	}
-	if !os.SameFile(infoA, infoB) || infoA.Size() != infoB.Size() || !infoA.ModTime().Equal(infoB.ModTime()) {
-		t.Fatalf("expected identical inode, size, and mtime for test setup")
+	if infoA.Size() != infoB.Size() || !infoA.ModTime().Equal(infoB.ModTime()) {
+		t.Fatalf("expected identical size and mtime for test setup")
+	}
+	if os.SameFile(infoA, infoB) {
+		t.Fatalf("expected replaced inode after atomic rename")
 	}
 
 	routes, err = srv.Routes()
