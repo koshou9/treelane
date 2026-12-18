@@ -517,7 +517,7 @@ func TestVersionHelpAndErrors(t *testing.T) {
 	if code := run([]string{"version"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("version exit=%d stderr=%q", code, stderr.String())
 	}
-	if strings.TrimSpace(stdout.String()) != "treelane v0.1.0" {
+	if strings.TrimSpace(stdout.String()) != "treelane v0.1.1" {
 		t.Fatalf("unexpected version: %q", stdout.String())
 	}
 

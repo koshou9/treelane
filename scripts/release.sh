@@ -4,7 +4,7 @@ set -eu
 if [ "$#" -gt 0 ]; then
 	VERSION="$1"
 else
-	VERSION="${VERSION:-v0.1.0}"
+	VERSION="${VERSION:-v0.1.1}"
 fi
 OUT_DIR="${OUT_DIR:-dist}"
 GO_BIN="${GO:-go}"

@@ -35,7 +35,7 @@ Download the archive for `darwin_arm64`, `darwin_amd64`, `linux_amd64`, `linux_a
 ### Go install
 
 ```sh
-go install github.com/koshou9/treelane/cmd/treelane@v0.1.0
+go install github.com/koshou9/treelane/cmd/treelane@v0.1.1
 ```
 
 ### Build from source
@@ -85,7 +85,7 @@ http://<branch>.<repo>.localhost:4080
 | `treelane doctor` | Scan (and optionally `--fix`) deleted worktrees, dead/orphan recorded PIDs, Chrome dirs, and stale `.git/index.lock` files. |
 | `treelane hook` | Render or `--install` worktree lifecycle hooks for `claude`, `cursor`, `worktrunk`, or `generic`. |
 | `treelane claude-hook` | Claude Code `WorktreeCreate` / `WorktreeRemove` command hook entrypoint (canonical path only on `stdout`). |
-| `treelane version` | Print CLI version (`treelane v0.1.0`). |
+| `treelane version` | Print CLI version (`treelane v0.1.1`). |
 
 ### Common examples & flags
 
@@ -173,7 +173,7 @@ make test-race       # run tests with race detector
 make vet             # run go vet
 make fmt             # format Go files
 make cross-check     # verify builds for all 5 OS/arch targets + Windows vet
-VERSION=v0.1.0 make release   # build release archives + checksums.txt in dist/
+VERSION=v0.1.1 make release   # build release archives + checksums.txt in dist/
 ```
 
 GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) run formatting, vet, race tests, and cross-platform builds on `main`/PRs, and publish archives + `checksums.txt` via `gh release create` on `v*` tags.

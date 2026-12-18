@@ -35,7 +35,7 @@
 ### Go 安装
 
 ```sh
-go install github.com/koshou9/treelane/cmd/treelane@v0.1.0
+go install github.com/koshou9/treelane/cmd/treelane@v0.1.1
 ```
 
 ### 从源码构建
@@ -85,7 +85,7 @@ http://<branch>.<repo>.localhost:4080
 | `treelane doctor` | 体检（并可选 `--fix`）已删除工作区、失效/孤儿 PID、残留 Chrome 目录及过期 `.git/index.lock`。 |
 | `treelane hook` | 输出或 `--install` 适用于 `claude`、`cursor`、`worktrunk`、`generic` 的生命周期钩子。 |
 | `treelane claude-hook` | Claude Code `WorktreeCreate` / `WorktreeRemove` 钩子入口（`stdout` 严格仅输出规范绝对路径）。 |
-| `treelane version` | 输出版本号（`treelane v0.1.0`）。 |
+| `treelane version` | 输出版本号（`treelane v0.1.1`）。 |
 
 ### 常用示例与参数
 
@@ -173,7 +173,7 @@ make test-race       # 开启竞态检测运行测试
 make vet             # 运行 go vet
 make fmt             # 格式化 Go 代码
 make cross-check     # 验证 5 个平台交叉编译与 Windows vet
-VERSION=v0.1.0 make release   # 在 dist/ 生成全部发布归档与 checksums.txt
+VERSION=v0.1.1 make release   # 在 dist/ 生成全部发布归档与 checksums.txt
 ```
 
 仓库内置 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml`：推送至 `main` 或发起 PR 时自动执行格式检查、vet、竞态测试与跨平台构建；推送 `v*` 标签时自动生成发布包与校验和并创建 GitHub Release。

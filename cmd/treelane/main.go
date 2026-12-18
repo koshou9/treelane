@@ -26,7 +26,7 @@ import (
 	"github.com/koshou9/treelane/internal/registry"
 )
 
-var version = "v0.1.0"
+var version = "v0.1.1"
 
 type syncOptions struct {
 	dir       string

@@ -1,7 +1,7 @@
 GO ?= go
 BINARY := bin/treelane
 CMD := ./cmd/treelane
-VERSION ?= v0.1.0
+VERSION ?= v0.1.1
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: build test test-race vet fmt cross-check release clean
