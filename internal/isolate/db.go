@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/koshou9/treelane/internal/envmerge"
@@ -195,8 +196,18 @@ func runDBCommand(ctx context.Context, baseURL, dbName string, create bool) erro
 		if p := u.Port(); p != "" {
 			args = append(args, "--protocol=TCP", "-P", p)
 		}
+	default:
+		return fmt.Errorf("isolate: unsupported database URL scheme %q (expected postgres, postgresql, or mysql)", u.Scheme)
+	}
+
+	binPath, err := exec.LookPath(bin)
+	if err != nil {
+		return fmt.Errorf("isolate: %s not found in PATH: %w", bin, err)
+	}
+
+	if scheme == "mysql" {
 		if sslMode := query.Get("ssl-mode"); sslMode != "" {
-			args = append(args, "--ssl-mode="+sslMode)
+			args = append(args, mysqlSSLArgs(ctx, binPath, sslMode)...)
 		}
 		if u.User != nil {
 			if user := u.User.Username(); user != "" {
@@ -208,13 +219,6 @@ func runDBCommand(ctx context.Context, baseURL, dbName string, create bool) erro
 			sqlStmt = fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`;", dbName)
 		}
 		args = append(args, "-e", sqlStmt)
-	default:
-		return fmt.Errorf("isolate: unsupported database URL scheme %q (expected postgres, postgresql, or mysql)", u.Scheme)
-	}
-
-	binPath, err := exec.LookPath(bin)
-	if err != nil {
-		return fmt.Errorf("isolate: %s not found in PATH: %w", bin, err)
 	}
 
 	cmd := exec.CommandContext(ctx, binPath, args...)
@@ -229,7 +233,8 @@ func runDBCommand(ctx context.Context, baseURL, dbName string, create bool) erro
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
-		if create && (scheme == "postgres" || scheme == "postgresql") && strings.Contains(strings.ToLower(msg), "already exists") {
+		if create && (scheme == "postgres" || scheme == "postgresql") &&
+			strings.Contains(strings.ToLower(msg), fmt.Sprintf("database %q already exists", strings.ToLower(dbName))) {
 			return nil
 		}
 		if msg != "" {
@@ -240,14 +245,33 @@ func runDBCommand(ctx context.Context, baseURL, dbName string, create bool) erro
 	return nil
 }
 
+func mysqlSSLArgs(ctx context.Context, binPath, sslMode string) []string {
+	verOut, err := exec.CommandContext(ctx, binPath, "--version").CombinedOutput()
+	if err == nil && strings.Contains(strings.ToLower(string(verOut)), "mariadb") {
+		switch strings.ToLower(sslMode) {
+		case "disabled":
+			return []string{"--skip-ssl"}
+		case "required":
+			return []string{"--ssl"}
+		case "verify_ca", "verify_identity":
+			return []string{"--ssl", "--ssl-verify-server-cert"}
+		case "preferred":
+			return nil
+		}
+	}
+	return []string{"--ssl-mode=" + sslMode}
+}
+
 func mergeEnv(base []string, overrides map[string]string) []string {
+	return mergeEnvForOS(base, overrides, runtime.GOOS == "windows")
+}
+
+func mergeEnvForOS(base []string, overrides map[string]string, caseInsensitive bool) []string {
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, entry := range base {
 		k, _, ok := strings.Cut(entry, "=")
-		if ok {
-			if _, replace := overrides[k]; replace {
-				continue
-			}
+		if ok && hasEnvKey(overrides, k, caseInsensitive) {
+			continue
 		}
 		out = append(out, entry)
 	}
@@ -255,4 +279,17 @@ func mergeEnv(base []string, overrides map[string]string) []string {
 		out = append(out, k+"="+v)
 	}
 	return out
+}
+
+func hasEnvKey(overrides map[string]string, key string, caseInsensitive bool) bool {
+	if !caseInsensitive {
+		_, ok := overrides[key]
+		return ok
+	}
+	for k := range overrides {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }

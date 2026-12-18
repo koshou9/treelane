@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -84,34 +83,16 @@ func MergeVars(path string, vars []KV) error {
 	}
 
 	return fsutil.WithFileLock(context.Background(), fsutil.TempLockPath("treelane-env", canonicalPath), 15*time.Second, func() error {
-		f, err := os.Open(path)
+		data, perm, exists, err := readFileWithPerm(path)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("envmerge: open %s: %w", path, err)
-			}
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				return fmt.Errorf("envmerge: create parent dir for %s: %w", path, err)
-			}
+			return err
+		}
+		if !exists {
 			content := []byte(FormatBlock(vars, "\n"))
 			if err := fsutil.WriteFileAtomic(path, content, 0o600); err != nil {
 				return fmt.Errorf("envmerge: %w", err)
 			}
 			return nil
-		}
-		defer f.Close()
-
-		info, err := f.Stat()
-		if err != nil {
-			return fmt.Errorf("envmerge: stat %s: %w", path, err)
-		}
-		if info.IsDir() {
-			return fmt.Errorf("envmerge: %s is a directory", path)
-		}
-
-		perm := info.Mode().Perm()
-		data, err := io.ReadAll(f)
-		if err != nil {
-			return fmt.Errorf("envmerge: read %s: %w", path, err)
 		}
 
 		eol := detectEOL(data)
@@ -161,27 +142,9 @@ func RemoveBlock(path string) (bool, error) {
 
 	var removed bool
 	err = fsutil.WithFileLock(context.Background(), fsutil.TempLockPath("treelane-env", canonicalPath), 15*time.Second, func() error {
-		f, err := os.Open(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return fmt.Errorf("envmerge: open %s: %w", path, err)
-		}
-		defer f.Close()
-
-		info, err := f.Stat()
-		if err != nil {
-			return fmt.Errorf("envmerge: stat %s: %w", path, err)
-		}
-		if info.IsDir() {
-			return fmt.Errorf("envmerge: %s is a directory", path)
-		}
-
-		perm := info.Mode().Perm()
-		data, err := io.ReadAll(f)
-		if err != nil {
-			return fmt.Errorf("envmerge: read %s: %w", path, err)
+		data, perm, exists, err := readFileWithPerm(path)
+		if err != nil || !exists {
+			return err
 		}
 
 		lines := scanLines(data)
@@ -217,6 +180,31 @@ func RemoveBlock(path string) (bool, error) {
 		return false, err
 	}
 	return removed, nil
+}
+
+func readFileWithPerm(path string) ([]byte, os.FileMode, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, fmt.Errorf("envmerge: open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("envmerge: stat %s: %w", path, err)
+	}
+	if info.IsDir() {
+		return nil, 0, false, fmt.Errorf("envmerge: %s is a directory", path)
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("envmerge: read %s: %w", path, err)
+	}
+	return data, info.Mode().Perm(), true, nil
 }
 
 func scanLines(data []byte) []lineSpan {

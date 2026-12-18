@@ -93,7 +93,7 @@ func SyncDepsContext(ctx context.Context, mainRoot, worktreePath, mode string, f
 	}
 
 	realCopy := needsRealCopy(frameworks)
-	lockPath := fsutil.TempLockPath("treelane-isolate", canonicalWT)
+	lockPath := fsutil.TempLockPath("treelane-deps", canonicalWT)
 	err = fsutil.WithFileLock(ctx, lockPath, isolateLockTimeout, func() error {
 		for _, name := range depDirs {
 			if err := ctx.Err(); err != nil {
@@ -117,26 +117,23 @@ func SyncDepsContext(ctx context.Context, mainRoot, worktreePath, mode string, f
 					}
 					return fmt.Errorf("isolate: resolve symlink %s: %w", src, err)
 				}
-				resolvedSrc = eval
-				st, err := os.Stat(resolvedSrc)
+				st, err := os.Stat(eval)
 				if err != nil {
 					if errors.Is(err, os.ErrNotExist) {
 						continue
 					}
-					return fmt.Errorf("isolate: stat %s: %w", resolvedSrc, err)
+					return fmt.Errorf("isolate: stat %s: %w", eval, err)
 				}
 				if !st.IsDir() {
 					continue
 				}
-			} else {
-				if !linfo.IsDir() {
-					continue
-				}
-				if eval, err := filepath.EvalSymlinks(src); err == nil {
-					resolvedSrc = eval
-				} else if abs, absErr := filepath.Abs(src); absErr == nil {
-					resolvedSrc = abs
-				}
+				resolvedSrc = eval
+			} else if !linfo.IsDir() {
+				continue
+			} else if eval, err := filepath.EvalSymlinks(src); err == nil {
+				resolvedSrc = eval
+			} else if abs, absErr := filepath.Abs(src); absErr == nil {
+				resolvedSrc = abs
 			}
 
 			dst := filepath.Join(worktreePath, name)
@@ -304,48 +301,13 @@ func IsolateSQLiteContext(ctx context.Context, mainRoot, worktreePath string, sq
 				continue
 			}
 
-			canonicalSrc, err := fsutil.CanonicalPath(src)
+			resolvedSrc, perm, skipReason, err := resolveRegularSource(canonicalMain, canonicalWT, rel, "sqlite", src, dst)
 			if err != nil {
-				return fmt.Errorf("isolate: canonicalize sqlite source %q: %w", rel, err)
+				return err
 			}
-			if !isWithinDir(canonicalMain, canonicalSrc) {
-				return fmt.Errorf("isolate: sqlite source %q escapes main root", rel)
-			}
-
-			canonicalDst, err := fsutil.CanonicalPath(dst)
-			if err != nil {
-				return fmt.Errorf("isolate: canonicalize sqlite destination %q: %w", rel, err)
-			}
-			if !isWithinDir(canonicalWT, canonicalDst) {
-				return fmt.Errorf("isolate: sqlite destination %q escapes worktree", rel)
-			}
-
-			resolvedSrc, err := filepath.EvalSymlinks(src)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					results = append(results, SQLiteResult{Source: src, Dest: dst, Reason: "source missing"})
-					continue
-				}
-				return fmt.Errorf("isolate: resolve %s: %w", src, err)
-			}
-			if !isWithinDir(canonicalMain, resolvedSrc) {
-				return fmt.Errorf("isolate: sqlite source %q escapes main root", rel)
-			}
-
-			info, err := os.Stat(resolvedSrc)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					results = append(results, SQLiteResult{Source: src, Dest: dst, Reason: "source missing"})
-					continue
-				}
-				return fmt.Errorf("isolate: stat %s: %w", resolvedSrc, err)
-			}
-			if info.IsDir() {
-				results = append(results, SQLiteResult{Source: src, Dest: dst, Reason: "source is directory"})
+			if skipReason != "" {
+				results = append(results, SQLiteResult{Source: src, Dest: dst, Reason: skipReason})
 				continue
-			}
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("isolate: sqlite source %q is not a regular file", rel)
 			}
 
 			if _, err := os.Lstat(dst); err == nil {
@@ -355,7 +317,14 @@ func IsolateSQLiteContext(ctx context.Context, mainRoot, worktreePath string, sq
 				return fmt.Errorf("isolate: lstat %s: %w", dst, err)
 			}
 
-			if err := copyFileExclusive(resolvedSrc, dst, info.Mode().Perm()); err != nil {
+			walDst := dst + "-wal"
+			if _, err := os.Lstat(walDst); err == nil {
+				return fmt.Errorf("isolate: stale wal %q exists without destination database %q; refusing to pair unrelated WAL with newly copied DB", rel+"-wal", rel)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("isolate: lstat %s: %w", walDst, err)
+			}
+
+			if err := copyFileExclusive(resolvedSrc, dst, perm); err != nil {
 				if errors.Is(err, os.ErrExist) {
 					results = append(results, SQLiteResult{Source: src, Dest: dst, Reason: "already exists"})
 					continue
@@ -365,9 +334,7 @@ func IsolateSQLiteContext(ctx context.Context, mainRoot, worktreePath string, sq
 
 			// Skip -shm (SQLite rebuilds it safely on open).
 			// shortcut: copying live -wal without a checkpoint/backup API may miss concurrent writes or capture a torn snapshot.
-			walSrc := src + "-wal"
-			walDst := dst + "-wal"
-			if err := copySQLiteWAL(canonicalMain, canonicalWT, rel+"-wal", walSrc, walDst); err != nil {
+			if err := copySQLiteWAL(canonicalMain, canonicalWT, rel+"-wal", src+"-wal", walDst); err != nil {
 				_ = os.Remove(dst)
 				return err
 			}
@@ -379,48 +346,57 @@ func IsolateSQLiteContext(ctx context.Context, mainRoot, worktreePath string, sq
 	if sameRoot {
 		return results, run()
 	}
-	lockPath := fsutil.TempLockPath("treelane-isolate", canonicalWT)
+	lockPath := fsutil.TempLockPath("treelane-sqlite", canonicalWT)
 	return results, fsutil.WithFileLock(ctx, lockPath, isolateLockTimeout, run)
 }
 
-func copySQLiteWAL(canonicalMain, canonicalWT, rel, sideSrc, sideDst string) error {
-	canonicalSideSrc, err := fsutil.CanonicalPath(sideSrc)
+func resolveRegularSource(canonicalMain, canonicalWT, rel, label, src, dst string) (string, os.FileMode, string, error) {
+	canonicalSrc, err := fsutil.CanonicalPath(src)
 	if err != nil {
-		return fmt.Errorf("isolate: canonicalize sqlite wal source %q: %w", rel, err)
+		return "", 0, "", fmt.Errorf("isolate: canonicalize %s source %q: %w", label, rel, err)
 	}
-	if !isWithinDir(canonicalMain, canonicalSideSrc) {
-		return fmt.Errorf("isolate: sqlite wal source %q escapes main root", rel)
+	if !isWithinDir(canonicalMain, canonicalSrc) {
+		return "", 0, "", fmt.Errorf("isolate: %s source %q escapes main root", label, rel)
 	}
-	canonicalSideDst, err := fsutil.CanonicalPath(sideDst)
+	canonicalDst, err := fsutil.CanonicalPath(dst)
 	if err != nil {
-		return fmt.Errorf("isolate: canonicalize sqlite wal destination %q: %w", rel, err)
+		return "", 0, "", fmt.Errorf("isolate: canonicalize %s destination %q: %w", label, rel, err)
 	}
-	if !isWithinDir(canonicalWT, canonicalSideDst) {
-		return fmt.Errorf("isolate: sqlite wal destination %q escapes worktree", rel)
+	if !isWithinDir(canonicalWT, canonicalDst) {
+		return "", 0, "", fmt.Errorf("isolate: %s destination %q escapes worktree", label, rel)
 	}
 
-	resolvedSideSrc, err := filepath.EvalSymlinks(sideSrc)
+	resolvedSrc, err := filepath.EvalSymlinks(src)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return "", 0, "source missing", nil
 		}
-		return fmt.Errorf("isolate: resolve %s: %w", sideSrc, err)
+		return "", 0, "", fmt.Errorf("isolate: resolve %s: %w", src, err)
 	}
-	if !isWithinDir(canonicalMain, resolvedSideSrc) {
-		return fmt.Errorf("isolate: sqlite wal source %q escapes main root", rel)
+	if !isWithinDir(canonicalMain, resolvedSrc) {
+		return "", 0, "", fmt.Errorf("isolate: %s source %q escapes main root", label, rel)
 	}
-	sideInfo, err := os.Stat(resolvedSideSrc)
+
+	info, err := os.Stat(resolvedSrc)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return "", 0, "source missing", nil
 		}
-		return fmt.Errorf("isolate: stat %s: %w", resolvedSideSrc, err)
+		return "", 0, "", fmt.Errorf("isolate: stat %s: %w", resolvedSrc, err)
 	}
-	if sideInfo.IsDir() {
-		return nil
+	if info.IsDir() {
+		return "", 0, "source is directory", nil
 	}
-	if !sideInfo.Mode().IsRegular() {
-		return fmt.Errorf("isolate: sqlite wal source %q is not a regular file", rel)
+	if !info.Mode().IsRegular() {
+		return "", 0, "", fmt.Errorf("isolate: %s source %q is not a regular file", label, rel)
+	}
+	return resolvedSrc, info.Mode().Perm(), "", nil
+}
+
+func copySQLiteWAL(canonicalMain, canonicalWT, rel, sideSrc, sideDst string) error {
+	resolvedSideSrc, perm, skipReason, err := resolveRegularSource(canonicalMain, canonicalWT, rel, "sqlite wal", sideSrc, sideDst)
+	if err != nil || skipReason != "" {
+		return err
 	}
 
 	if _, err := os.Lstat(sideDst); err == nil {
@@ -429,7 +405,7 @@ func copySQLiteWAL(canonicalMain, canonicalWT, rel, sideSrc, sideDst string) err
 		return fmt.Errorf("isolate: lstat %s: %w", sideDst, err)
 	}
 
-	if err := copyFileExclusive(resolvedSideSrc, sideDst, sideInfo.Mode().Perm()); err != nil {
+	if err := copyFileExclusive(resolvedSideSrc, sideDst, perm); err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) {
 			return nil
 		}
@@ -486,7 +462,7 @@ func copyFileExclusive(src, dst string, perm os.FileMode) error {
 		if errors.Is(err, os.ErrExist) {
 			return os.ErrExist
 		}
-		if errors.Is(err, errors.ErrUnsupported) {
+		if isHardlinkUnsupported(err) {
 			// Fallback when hardlinks are unsupported on the filesystem (serialized by per-worktree lock).
 			if _, statErr := os.Lstat(dst); statErr == nil {
 				return os.ErrExist

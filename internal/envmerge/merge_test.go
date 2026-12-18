@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -47,8 +48,10 @@ func TestMergeVarsCreatesMissingFileWith0600(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat failed: %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("expected perm 0600, got %04o", got)
+	if runtime.GOOS != "windows" {
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("expected perm 0600, got %04o", got)
+		}
 	}
 
 	data, err := os.ReadFile(path)
@@ -114,8 +117,10 @@ func TestMergeVarsTenIterationsByteExactPreservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iteration %d stat failed: %v", i, err)
 		}
-		if gotPerm := info.Mode().Perm(); gotPerm != 0o600 {
-			t.Fatalf("iteration %d expected perm 0600, got %04o", i, gotPerm)
+		if runtime.GOOS != "windows" {
+			if gotPerm := info.Mode().Perm(); gotPerm != 0o600 {
+				t.Fatalf("iteration %d expected perm 0600, got %04o", i, gotPerm)
+			}
 		}
 	}
 
@@ -140,8 +145,10 @@ func TestMergeVarsPreservesPermissions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat %04o failed: %v", perm, err)
 		}
-		if got := info.Mode().Perm(); got != perm {
-			t.Fatalf("expected perm %04o preserved, got %04o", perm, got)
+		if runtime.GOOS != "windows" {
+			if got := info.Mode().Perm(); got != perm {
+				t.Fatalf("expected perm %04o preserved, got %04o", perm, got)
+			}
 		}
 	}
 }
@@ -395,8 +402,10 @@ func TestRemoveBlockRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat failed: %v", err)
 		}
-		if info.Mode().Perm() != 0o600 {
-			t.Fatalf("expected 0600 preserved, got %04o", info.Mode().Perm())
+		if runtime.GOOS != "windows" {
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("expected 0600 preserved, got %04o", info.Mode().Perm())
+			}
 		}
 	})
 

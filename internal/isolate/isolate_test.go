@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/koshou9/treelane/internal/envmerge"
@@ -108,6 +109,9 @@ func TestSyncDeps(t *testing.T) {
 
 		res, err := SyncDeps(mainRoot, wt, "symlink", nil)
 		if err != nil {
+			if isSymlinkPrivErr(err) {
+				t.Skipf("symlink privilege unavailable on windows: %v", err)
+			}
 			t.Fatalf("SyncDeps symlink failed: %v", err)
 		}
 		if len(res.Entries) != 1 || res.Entries[0].Method != "symlink" {
@@ -151,9 +155,7 @@ func TestSyncDeps(t *testing.T) {
 		}
 
 		mainRoot := t.TempDir()
-		if err := os.Symlink(realDeps, filepath.Join(mainRoot, "node_modules")); err != nil {
-			t.Fatalf("symlink setup failed: %v", err)
-		}
+		symlinkOrSkip(t, realDeps, filepath.Join(mainRoot, "node_modules"))
 
 		// symlink mode points to resolved real dir
 		wtSym := t.TempDir()
@@ -224,6 +226,9 @@ func TestSyncDeps(t *testing.T) {
 		skipped := 0
 		for i := 0; i < workers; i++ {
 			if errs[i] != nil {
+				if isSymlinkPrivErr(errs[i]) {
+					t.Skipf("symlink privilege unavailable on windows: %v", errs[i])
+				}
 				t.Fatalf("worker %d failed: %v", i, errs[i])
 			}
 			if len(results[i].Entries) != 1 {
@@ -312,18 +317,14 @@ func TestIsolateSQLiteSafetyAndConcurrency(t *testing.T) {
 		// src itself symlinked outside mainRoot
 		mainRoot := t.TempDir()
 		wt := t.TempDir()
-		if err := os.Symlink(secret, filepath.Join(mainRoot, "escape.db")); err != nil {
-			t.Fatalf("symlink failed: %v", err)
-		}
+		symlinkOrSkip(t, secret, filepath.Join(mainRoot, "escape.db"))
 		if _, err := IsolateSQLite(mainRoot, wt, []string{"escape.db"}); err == nil {
 			t.Fatal("expected error for symlinked src escaping mainRoot")
 		}
 
 		// src parent dir symlinked outside mainRoot
 		mainRoot2 := t.TempDir()
-		if err := os.Symlink(outside, filepath.Join(mainRoot2, "data")); err != nil {
-			t.Fatalf("symlink failed: %v", err)
-		}
+		symlinkOrSkip(t, outside, filepath.Join(mainRoot2, "data"))
 		if _, err := IsolateSQLite(mainRoot2, wt, []string{"data/secret.db"}); err == nil {
 			t.Fatal("expected error for symlinked src parent escaping mainRoot")
 		}
@@ -332,9 +333,7 @@ func TestIsolateSQLiteSafetyAndConcurrency(t *testing.T) {
 		mainRoot3 := t.TempDir()
 		wt3 := t.TempDir()
 		mustWrite(t, filepath.Join(mainRoot3, "data", "app.db"), "ok")
-		if err := os.Symlink(outside, filepath.Join(wt3, "data")); err != nil {
-			t.Fatalf("symlink failed: %v", err)
-		}
+		symlinkOrSkip(t, outside, filepath.Join(wt3, "data"))
 		if _, err := IsolateSQLite(mainRoot3, wt3, []string{"data/app.db"}); err == nil {
 			t.Fatal("expected error for symlinked dst parent escaping worktreePath")
 		}
@@ -344,9 +343,7 @@ func TestIsolateSQLiteSafetyAndConcurrency(t *testing.T) {
 
 		// dst itself symlinked outside worktreePath
 		wt4 := t.TempDir()
-		if err := os.Symlink(secret, filepath.Join(wt4, "app.db")); err != nil {
-			t.Fatalf("symlink failed: %v", err)
-		}
+		symlinkOrSkip(t, secret, filepath.Join(wt4, "app.db"))
 		mustWrite(t, filepath.Join(mainRoot3, "app.db"), "ok")
 		if _, err := IsolateSQLite(mainRoot3, wt4, []string{"app.db"}); err == nil {
 			t.Fatal("expected error for symlinked dst escaping worktreePath")
@@ -364,9 +361,7 @@ func TestIsolateSQLiteSafetyAndConcurrency(t *testing.T) {
 		mainRoot := t.TempDir()
 		wt := t.TempDir()
 		mustWrite(t, filepath.Join(mainRoot, "data", "app.db"), "db-bytes")
-		if err := os.Symlink(outsideWAL, filepath.Join(mainRoot, "data", "app.db-wal")); err != nil {
-			t.Fatalf("symlink failed: %v", err)
-		}
+		symlinkOrSkip(t, outsideWAL, filepath.Join(mainRoot, "data", "app.db-wal"))
 		if _, err := IsolateSQLite(mainRoot, wt, []string{"data/app.db"}); err == nil {
 			t.Fatal("expected error when -wal escapes mainRoot")
 		}
@@ -393,6 +388,24 @@ func TestIsolateSQLiteSafetyAndConcurrency(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects stale pre-existing wal without db", func(t *testing.T) {
+		mainRoot := t.TempDir()
+		wt := t.TempDir()
+		mustWrite(t, filepath.Join(mainRoot, "data", "app.db"), "fresh-db")
+		mustWrite(t, filepath.Join(wt, "data", "app.db-wal"), "stale-wal")
+
+		_, err := IsolateSQLite(mainRoot, wt, []string{"data/app.db"})
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "wal") {
+			t.Fatalf("expected stale wal error, got %v", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(wt, "data", "app.db")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected destination db not to be created when stale wal exists, err=%v", statErr)
+		}
+		if got, _ := os.ReadFile(filepath.Join(wt, "data", "app.db-wal")); string(got) != "stale-wal" {
+			t.Fatalf("stale wal unexpectedly modified: %q", string(got))
+		}
+	})
+
 	t.Run("rejects non-regular file", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("mkfifo unavailable on windows")
@@ -405,6 +418,21 @@ func TestIsolateSQLiteSafetyAndConcurrency(t *testing.T) {
 		}
 		if _, err := IsolateSQLite(mainRoot, wt, []string{"pipe.db"}); err == nil {
 			t.Fatal("expected error for FIFO sqlite source")
+		}
+
+		// FIFO -wal is rejected and newly copied dst db is rolled back.
+		mainRoot2 := t.TempDir()
+		wt2 := t.TempDir()
+		mustWrite(t, filepath.Join(mainRoot2, "app.db"), "db-bytes")
+		walFIFO := filepath.Join(mainRoot2, "app.db-wal")
+		if out, err := exec.Command("mkfifo", walFIFO).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo wal failed: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		if _, err := IsolateSQLite(mainRoot2, wt2, []string{"app.db"}); err == nil {
+			t.Fatal("expected error for FIFO sqlite -wal source")
+		}
+		if _, err := os.Lstat(filepath.Join(wt2, "app.db")); !os.IsNotExist(err) {
+			t.Fatalf("expected copied dst db rolled back on FIFO -wal error, err=%v", err)
 		}
 	})
 
@@ -649,9 +677,15 @@ func TestRunDBCommandWithFakeBinaries(t *testing.T) {
 
 	binDir := t.TempDir()
 	capturePath := filepath.Join(t.TempDir(), "capture.json")
+	versionLogPath := filepath.Join(t.TempDir(), "version.log")
 	writeFakeBin := func(name string) {
 		t.Helper()
 		script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'called\n' >> "$VERSION_LOG_FILE"
+  printf '%s\n' "${FAKE_VERSION:-mysql  Ver 8.0.36}"
+  exit 0
+fi
 python3 - "$CAPTURE_FILE" "$0" "$@" <<'PY'
 import json, os, sys
 out_path = sys.argv[1]
@@ -699,9 +733,11 @@ exit "${FAKE_EXIT:-0}"
 
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("CAPTURE_FILE", capturePath)
+	t.Setenv("VERSION_LOG_FILE", versionLogPath)
 	t.Setenv("PGSSLMODE", "stale-mode")
 	t.Setenv("FAKE_EXIT", "0")
 	t.Setenv("FAKE_STDERR", "")
+	t.Setenv("FAKE_VERSION", "mysql  Ver 8.0.36")
 
 	ctx := context.Background()
 	pgURL := "postgres://pguser:pg%40secret@127.0.0.1:5433/app?sslmode=require&sslrootcert=/ca.pem&sslcert=/c.pem&sslkey=/k.pem&connect_timeout=7"
@@ -722,11 +758,22 @@ exit "${FAKE_EXIT:-0}"
 		t.Fatalf("unexpected postgres env: %+v", c.Env)
 	}
 
-	// Postgres "already exists" is idempotent success.
+	// Postgres "database \"<name>\" already exists" is idempotent success.
 	t.Setenv("FAKE_EXIT", "1")
 	t.Setenv("FAKE_STDERR", `createdb: error: database creation failed: ERROR:  database "app_lane_1" already exists`)
 	if err := ProvisionDB(ctx, pgURL, "app_lane_1"); err != nil {
-		t.Fatalf("expected idempotent success on already exists, got: %v", err)
+		t.Fatalf("expected idempotent success on exact database already exists, got: %v", err)
+	}
+
+	// Unrelated "already exists" errors still fail.
+	for _, unrelated := range []string{
+		`createdb: error: database creation failed: ERROR:  database "other_db" already exists`,
+		`createdb: error: ERROR:  role "pguser" already exists`,
+	} {
+		t.Setenv("FAKE_STDERR", unrelated)
+		if err := ProvisionDB(ctx, pgURL, "app_lane_1"); err == nil {
+			t.Fatalf("expected failure for unrelated already exists message %q", unrelated)
+		}
 	}
 
 	// Other Postgres failures still return error.
@@ -763,13 +810,87 @@ exit "${FAKE_EXIT:-0}"
 		t.Fatalf("expected MYSQL_PWD=mysecret, got %+v", c.Env)
 	}
 
-	// MySQL without port omits --protocol=TCP.
+	// MySQL without port omits --protocol=TCP and does not call --version when ssl-mode is absent.
+	_ = os.Remove(versionLogPath)
 	if err := DropDB(ctx, "mysql://myuser:mysecret@localhost/app", "app_lane_1"); err != nil {
 		t.Fatalf("DropDB mysql failed: %v", err)
 	}
 	c = readCap(t)
 	if slices.Contains(c.Args, "--protocol=TCP") {
 		t.Fatalf("did not expect --protocol=TCP without port: %v", c.Args)
+	}
+	if _, err := os.Stat(versionLogPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no mysql --version call when ssl-mode is absent, err=%v", err)
+	}
+
+	// MariaDB ssl-mode flag mapping.
+	t.Setenv("FAKE_VERSION", "mysql  Ver 15.1 Distrib 10.11.6-MariaDB, for debian-linux-gnu")
+	mariaCases := []struct {
+		sslMode  string
+		wantArgs []string
+	}{
+		{sslMode: "disabled", wantArgs: []string{"-h", "localhost", "--skip-ssl", "-u", "myuser", "-e", "CREATE DATABASE IF NOT EXISTS `app_lane_1`;"}},
+		{sslMode: "required", wantArgs: []string{"-h", "localhost", "--ssl", "-u", "myuser", "-e", "CREATE DATABASE IF NOT EXISTS `app_lane_1`;"}},
+		{sslMode: "verify_ca", wantArgs: []string{"-h", "localhost", "--ssl", "--ssl-verify-server-cert", "-u", "myuser", "-e", "CREATE DATABASE IF NOT EXISTS `app_lane_1`;"}},
+		{sslMode: "verify_identity", wantArgs: []string{"-h", "localhost", "--ssl", "--ssl-verify-server-cert", "-u", "myuser", "-e", "CREATE DATABASE IF NOT EXISTS `app_lane_1`;"}},
+		{sslMode: "preferred", wantArgs: []string{"-h", "localhost", "-u", "myuser", "-e", "CREATE DATABASE IF NOT EXISTS `app_lane_1`;"}},
+		{sslMode: "custom_mode", wantArgs: []string{"-h", "localhost", "--ssl-mode=custom_mode", "-u", "myuser", "-e", "CREATE DATABASE IF NOT EXISTS `app_lane_1`;"}},
+	}
+	for _, tc := range mariaCases {
+		t.Run("mariadb ssl-mode="+tc.sslMode, func(t *testing.T) {
+			_ = os.Remove(versionLogPath)
+			u := "mysql://myuser:mysecret@localhost/app?ssl-mode=" + tc.sslMode
+			if err := ProvisionDB(ctx, u, "app_lane_1"); err != nil {
+				t.Fatalf("ProvisionDB mariadb %s failed: %v", tc.sslMode, err)
+			}
+			got := readCap(t)
+			if !slices.Equal(got.Args, tc.wantArgs) {
+				t.Fatalf("mariadb ssl-mode=%s args mismatch: got %v, want %v", tc.sslMode, got.Args, tc.wantArgs)
+			}
+			if _, err := os.Stat(versionLogPath); err != nil {
+				t.Fatalf("expected mysql --version to be called for ssl-mode=%s: %v", tc.sslMode, err)
+			}
+		})
+	}
+}
+
+func TestMergeEnvCaseSensitivity(t *testing.T) {
+	base := []string{"PGSSLMODE=prefer", "PgPassword=old", "KEEP=1"}
+	overrides := map[string]string{"pgsslmode": "require", "PGPASSWORD": "new"}
+
+	gotCI := mergeEnvForOS(base, overrides, true)
+	if slices.Contains(gotCI, "PGSSLMODE=prefer") || slices.Contains(gotCI, "PgPassword=old") {
+		t.Fatalf("expected case-insensitive replacement, got %v", gotCI)
+	}
+	if !slices.Contains(gotCI, "KEEP=1") || !slices.Contains(gotCI, "pgsslmode=require") || !slices.Contains(gotCI, "PGPASSWORD=new") {
+		t.Fatalf("missing expected entries in case-insensitive merge: %v", gotCI)
+	}
+
+	gotCS := mergeEnvForOS(base, overrides, false)
+	if !slices.Contains(gotCS, "PGSSLMODE=prefer") || !slices.Contains(gotCS, "PgPassword=old") {
+		t.Fatalf("expected case-sensitive merge to preserve differing case keys, got %v", gotCS)
+	}
+	if !slices.Contains(gotCS, "pgsslmode=require") || !slices.Contains(gotCS, "PGPASSWORD=new") {
+		t.Fatalf("expected overrides appended in case-sensitive merge, got %v", gotCS)
+	}
+}
+
+func isSymlinkPrivErr(err error) bool {
+	if runtime.GOOS != "windows" || err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.Errno(1314)) ||
+		strings.Contains(strings.ToLower(err.Error()), "privilege")
+}
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if isSymlinkPrivErr(err) {
+			t.Skipf("symlink privilege unavailable on windows: %v", err)
+		}
+		t.Fatalf("symlink failed: %v", err)
 	}
 }
 
