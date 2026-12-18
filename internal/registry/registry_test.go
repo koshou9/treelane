@@ -1,18 +1,23 @@
 package registry
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/koshou9/treelane/internal/fsutil"
 )
 
 func TestDefaultPathPrecedence(t *testing.T) {
@@ -287,7 +292,10 @@ func TestAllocateSkipsOccupiedTCPPort(t *testing.T) {
 }
 
 func TestReleaseAndSlotReuse(t *testing.T) {
+	basePort := findFreeTestWindow(t, 20)
 	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+	store.portStart = basePort
+	store.portEnd = basePort + 19
 	wtA := t.TempDir()
 	wtB := t.TempDir()
 	wtMissing := t.TempDir()
@@ -610,5 +618,277 @@ func TestAllocateProxyPortEnvOverride(t *testing.T) {
 	t.Setenv("TREELANE_PROXY_PORT", "not-a-port")
 	if _, err := store.Allocate(AllocateRequest{WorktreePath: wt, RepoName: "app", Branch: "feat/bad"}); err == nil {
 		t.Fatalf("expected error for invalid TREELANE_PROXY_PORT")
+	}
+}
+
+func TestCrossProcessLockHelper(t *testing.T) {
+	if os.Getenv("TREELANE_TEST_LOCK_HELPER") != "1" {
+		return
+	}
+	regPath := os.Getenv("TREELANE_TEST_LOCK_REG")
+	store := Open(regPath)
+	err := store.WithNamedLock("xproc-test", 0, func() error {
+		t.Fatal("child acquired contended cross-process lock")
+		return nil
+	})
+	if err == nil {
+		os.Exit(2)
+	}
+}
+
+func TestCrossProcessLockContention(t *testing.T) {
+	regPath := filepath.Join(t.TempDir(), "registry.json")
+	store := Open(regPath)
+
+	err := store.WithNamedLock("xproc-test", time.Second, func() error {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestCrossProcessLockHelper$")
+		cmd.Env = append(os.Environ(),
+			"TREELANE_TEST_LOCK_HELPER=1",
+			"TREELANE_TEST_LOCK_REG="+regPath,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("helper failed while lock held: %v\n%s", err, string(out))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("TestCrossProcessLockContention: %v", err)
+	}
+}
+
+func TestDeletedSymlinkedWorktreeReleaseAndGet(t *testing.T) {
+	base := t.TempDir()
+	realBase := filepath.Join(base, "real")
+	if err := os.MkdirAll(realBase, 0o755); err != nil {
+		t.Fatalf("mkdir realBase: %v", err)
+	}
+	linkBase := filepath.Join(base, "link")
+	if err := os.Symlink(realBase, linkBase); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		t.Fatalf("symlink: %v", err)
+	}
+
+	wtViaLink := filepath.Join(linkBase, "wt-gone")
+	if err := os.Mkdir(wtViaLink, 0o755); err != nil {
+		t.Fatalf("mkdir wtViaLink: %v", err)
+	}
+
+	store := Open(filepath.Join(base, "registry.json"))
+	lane, err := store.Allocate(AllocateRequest{
+		WorktreePath: wtViaLink,
+		RepoName:     "app",
+		Branch:       "feat/sym",
+	})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+
+	if err := os.Remove(wtViaLink); err != nil {
+		t.Fatalf("remove wtViaLink: %v", err)
+	}
+
+	got, ok, err := store.Get(wtViaLink)
+	if err != nil || !ok {
+		t.Fatalf("Get after delete = (ok=%v, err=%v), want (true, nil)", ok, err)
+	}
+	if got.WorktreePath != lane.WorktreePath {
+		t.Fatalf("Get WorktreePath = %q, want %q", got.WorktreePath, lane.WorktreePath)
+	}
+
+	removed, err := store.Release(wtViaLink)
+	if err != nil || !removed {
+		t.Fatalf("Release after delete = (removed=%v, err=%v), want (true, nil)", removed, err)
+	}
+}
+
+func TestAllocateDisambiguatesCollidingSlugs(t *testing.T) {
+	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+	wt1 := t.TempDir()
+	wt2 := t.TempDir()
+
+	l1, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt1,
+		RepoName:     "my-app",
+		Branch:       "feat/user-auth",
+	})
+	if err != nil {
+		t.Fatalf("Allocate wt1: %v", err)
+	}
+	l2, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt2,
+		RepoName:     "my-app",
+		Branch:       "feat/user_auth",
+	})
+	if err != nil {
+		t.Fatalf("Allocate wt2: %v", err)
+	}
+
+	if l1.URL != "http://feat-user-auth.my-app.localhost:4080" {
+		t.Fatalf("non-colliding lane URL changed: %q", l1.URL)
+	}
+	if l1.DBName != "my_app_feat_user_auth" {
+		t.Fatalf("non-colliding lane DBName changed: %q", l1.DBName)
+	}
+	if strings.EqualFold(l1.URL, l2.URL) {
+		t.Fatalf("expected distinct URLs, both got %q", l1.URL)
+	}
+	if l1.DBName == l2.DBName {
+		t.Fatalf("expected distinct DBNames, both got %q", l1.DBName)
+	}
+	dbRe := regexp.MustCompile(`^[a-z0-9_]{1,63}$`)
+	if !dbRe.MatchString(l2.DBName) {
+		t.Fatalf("disambiguated DBName %q violates ^[a-z0-9_]{1,63}$", l2.DBName)
+	}
+
+	// Verify long DBName stays within 63 chars when disambiguated.
+	longBranch := strings.Repeat("alpha_", 10) + "end"
+	wt3 := t.TempDir()
+	wt4 := t.TempDir()
+	if _, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt3,
+		RepoName:     strings.Repeat("repo_", 10) + "x",
+		Branch:       longBranch,
+	}); err != nil {
+		t.Fatalf("Allocate wt3: %v", err)
+	}
+	l4, err := store.Allocate(AllocateRequest{
+		WorktreePath: wt4,
+		RepoName:     strings.Repeat("repo_", 10) + "x",
+		Branch:       strings.ReplaceAll(longBranch, "_", "-"),
+	})
+	if err != nil {
+		t.Fatalf("Allocate wt4: %v", err)
+	}
+	if !dbRe.MatchString(l4.DBName) {
+		t.Fatalf("long disambiguated DBName %q (len=%d) violates ^[a-z0-9_]{1,63}$", l4.DBName, len(l4.DBName))
+	}
+	if len(l4.Slug) > maxDNSLabelLen {
+		t.Fatalf("long disambiguated DNS label %q (len=%d) exceeds %d", l4.Slug, len(l4.Slug), maxDNSLabelLen)
+	}
+}
+
+func TestWithNamedLockDistinctNamesDoNotAlias(t *testing.T) {
+	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() {
+		done <- store.WithNamedLock("my-lock", time.Second, func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+
+	<-held
+	err := store.WithNamedLockContext(context.Background(), "my_lock", 0, func() error {
+		return nil
+	})
+	close(release)
+
+	if err != nil {
+		t.Fatalf("distinct lock name my_lock blocked by my-lock: %v", err)
+	}
+	if herr := <-done; herr != nil {
+		t.Fatalf("holder failed: %v", herr)
+	}
+}
+
+func TestPrunePIDsPreservesLivePIDs(t *testing.T) {
+	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+	wt := t.TempDir()
+
+	if pruned, err := store.PrunePIDs(wt, []int{1}); err != nil || pruned {
+		t.Fatalf("PrunePIDs missing registry = (%v, %v), want (false, nil)", pruned, err)
+	}
+
+	if _, err := store.Allocate(AllocateRequest{WorktreePath: wt, RepoName: "app", Branch: "main"}); err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	if err := store.UpdatePIDs(wt, []int{101, 202, 303}); err != nil {
+		t.Fatalf("UpdatePIDs: %v", err)
+	}
+
+	// Simulate a newly added live PID (303) not in deadPIDs ([101, 999]).
+	pruned, err := store.PrunePIDs(wt, []int{101, 999})
+	if err != nil || !pruned {
+		t.Fatalf("PrunePIDs = (%v, %v), want (true, nil)", pruned, err)
+	}
+	got, ok, err := store.Get(wt)
+	if err != nil || !ok {
+		t.Fatalf("Get: ok=%v err=%v", ok, err)
+	}
+	if len(got.PIDs) != 2 || got.PIDs[0] != 202 || got.PIDs[1] != 303 {
+		t.Fatalf("PIDs after prune = %v, want [202 303]", got.PIDs)
+	}
+
+	// Pruning already-absent PIDs is a no-op returning false.
+	pruned, err = store.PrunePIDs(wt, []int{101})
+	if err != nil || pruned {
+		t.Fatalf("second PrunePIDs = (%v, %v), want (false, nil)", pruned, err)
+	}
+}
+
+func TestReadSnapshotWithoutWriteLock(t *testing.T) {
+	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+
+	// Missing registry returns empty non-nil slice.
+	empty, err := store.ReadSnapshot()
+	if err != nil {
+		t.Fatalf("ReadSnapshot missing: %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("ReadSnapshot missing = %#v, want empty non-nil slice", empty)
+	}
+
+	wt1 := t.TempDir()
+	wt2 := t.TempDir()
+	l1, err := store.Allocate(AllocateRequest{WorktreePath: wt1, RepoName: "app", Branch: "one"})
+	if err != nil {
+		t.Fatalf("Allocate wt1: %v", err)
+	}
+	l2, err := store.Allocate(AllocateRequest{WorktreePath: wt2, RepoName: "app", Branch: "two"})
+	if err != nil {
+		t.Fatalf("Allocate wt2: %v", err)
+	}
+
+	// Hold the registry write lock in another goroutine while reading snapshot.
+	store.lockTimeout = 50 * time.Millisecond
+	lockHeld := make(chan struct{})
+	lockRelease := make(chan struct{})
+	lockDone := make(chan error, 1)
+	go func() {
+		lockDone <- fsutil.WithFileLock(context.Background(), store.lockPath(), time.Second, func() error {
+			close(lockHeld)
+			<-lockRelease
+			return nil
+		})
+	}()
+	<-lockHeld
+
+	snap, err := store.ReadSnapshot()
+	// Confirm the write lock actually blocks List() while held.
+	if _, listErr := store.List(); listErr == nil {
+		t.Fatalf("expected List() to time out while write lock held")
+	}
+	close(lockRelease)
+	if err != nil {
+		t.Fatalf("ReadSnapshot while write lock held failed: %v", err)
+	}
+	if lerr := <-lockDone; lerr != nil {
+		t.Fatalf("lock holder failed: %v", lerr)
+	}
+
+	if len(snap) != 2 {
+		t.Fatalf("len(snap) = %d, want 2", len(snap))
+	}
+	if snap[0].WorktreePath != l1.WorktreePath || snap[1].WorktreePath != l2.WorktreePath {
+		t.Fatalf("snap order = [%s, %s], want [%s, %s]",
+			snap[0].WorktreePath, snap[1].WorktreePath, l1.WorktreePath, l2.WorktreePath)
 	}
 }
