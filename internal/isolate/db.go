@@ -2,6 +2,7 @@ package isolate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -37,7 +38,8 @@ func RewriteDatabaseURL(rawURL, dbName string) (string, bool) {
 }
 
 // FindBaseDatabaseURL reads DATABASE_URL from envPath, ignoring lines inside
-// the treelane managed block. Returns "" if missing or unreadable.
+// the treelane managed block. Returns "" if missing, unreadable, or if managed
+// block markers are malformed (unclosed, nested, duplicate, or out-of-order).
 func FindBaseDatabaseURL(envPath string) string {
 	data, err := os.ReadFile(envPath)
 	if err != nil {
@@ -45,35 +47,91 @@ func FindBaseDatabaseURL(envPath string) string {
 	}
 	var found string
 	inManaged := false
+	seenBlock := false
 	for _, rawLine := range strings.Split(string(data), "\n") {
 		line := strings.TrimSuffix(rawLine, "\r")
 		if line == envmerge.BeginMarker {
+			if inManaged || seenBlock {
+				return ""
+			}
 			inManaged = true
 			continue
 		}
 		if line == envmerge.EndMarker {
+			if !inManaged {
+				return ""
+			}
 			inManaged = false
+			seenBlock = true
 			continue
 		}
 		if inManaged {
 			continue
 		}
 		trimmed := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(trimmed, "export ") {
-			trimmed = strings.TrimLeft(strings.TrimPrefix(trimmed, "export "), " \t")
+		if strings.HasPrefix(trimmed, "export") && len(trimmed) > len("export") && (trimmed[len("export")] == ' ' || trimmed[len("export")] == '\t') {
+			trimmed = strings.TrimLeft(trimmed[len("export"):], " \t")
 		}
 		if !strings.HasPrefix(trimmed, "DATABASE_URL=") {
 			continue
 		}
-		val := strings.TrimSpace(strings.TrimPrefix(trimmed, "DATABASE_URL="))
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = val[1 : len(val)-1]
-		}
-		if val != "" {
-			found = val
-		}
+		found = parseEnvValue(strings.TrimPrefix(trimmed, "DATABASE_URL="))
+	}
+	if inManaged {
+		return ""
 	}
 	return found
+}
+
+func parseEnvValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	switch s[0] {
+	case '\'':
+		end := strings.IndexByte(s[1:], '\'')
+		if end < 0 {
+			return ""
+		}
+		rest := strings.TrimLeft(s[1+end+1:], " \t")
+		if rest != "" && rest[0] != '#' {
+			return ""
+		}
+		return s[1 : 1+end]
+	case '"':
+		var b strings.Builder
+		closed := false
+		rest := ""
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+			if s[i] == '"' {
+				closed = true
+				rest = strings.TrimLeft(s[i+1:], " \t")
+				break
+			}
+			b.WriteByte(s[i])
+		}
+		if !closed {
+			return ""
+		}
+		if rest != "" && rest[0] != '#' {
+			return ""
+		}
+		return b.String()
+	default:
+		for i := 0; i < len(s); i++ {
+			if s[i] == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+				s = s[:i]
+				break
+			}
+		}
+		return strings.TrimSpace(s)
+	}
 }
 
 // ProvisionDB creates dbName using the server described by baseURL.
@@ -92,12 +150,15 @@ func runDBCommand(ctx context.Context, baseURL, dbName string, create bool) erro
 	}
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || u.Hostname() == "" {
-		return fmt.Errorf("isolate: invalid database URL %q", baseURL)
+		return errors.New("isolate: invalid database URL (expected valid URL with host)")
 	}
 
+	scheme := strings.ToLower(u.Scheme)
+	query := u.Query()
 	var bin, envKey string
 	var args []string
-	switch strings.ToLower(u.Scheme) {
+	extraEnv := map[string]string{}
+	switch scheme {
 	case "postgres", "postgresql":
 		envKey = "PGPASSWORD"
 		if create {
@@ -106,7 +167,7 @@ func runDBCommand(ctx context.Context, baseURL, dbName string, create bool) erro
 			bin = "dropdb"
 			args = append(args, "--if-exists")
 		}
-		args = append(args, "-h", u.Hostname())
+		args = append(args, "-w", "-h", u.Hostname())
 		if p := u.Port(); p != "" {
 			args = append(args, "-p", p)
 		}
@@ -116,23 +177,37 @@ func runDBCommand(ctx context.Context, baseURL, dbName string, create bool) erro
 			}
 		}
 		args = append(args, dbName)
+		for param, pgEnv := range map[string]string{
+			"sslmode":         "PGSSLMODE",
+			"sslrootcert":     "PGSSLROOTCERT",
+			"sslcert":         "PGSSLCERT",
+			"sslkey":          "PGSSLKEY",
+			"connect_timeout": "PGCONNECT_TIMEOUT",
+		} {
+			if v := query.Get(param); v != "" {
+				extraEnv[pgEnv] = v
+			}
+		}
 	case "mysql":
 		bin = "mysql"
 		envKey = "MYSQL_PWD"
 		args = append(args, "-h", u.Hostname())
 		if p := u.Port(); p != "" {
-			args = append(args, "-P", p)
+			args = append(args, "--protocol=TCP", "-P", p)
+		}
+		if sslMode := query.Get("ssl-mode"); sslMode != "" {
+			args = append(args, "--ssl-mode="+sslMode)
 		}
 		if u.User != nil {
 			if user := u.User.Username(); user != "" {
 				args = append(args, "-u", user)
 			}
 		}
-		query := fmt.Sprintf("DROP DATABASE IF EXISTS `%s`;", dbName)
+		sqlStmt := fmt.Sprintf("DROP DATABASE IF EXISTS `%s`;", dbName)
 		if create {
-			query = fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`;", dbName)
+			sqlStmt = fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`;", dbName)
 		}
-		args = append(args, "-e", query)
+		args = append(args, "-e", sqlStmt)
 	default:
 		return fmt.Errorf("isolate: unsupported database URL scheme %q (expected postgres, postgresql, or mysql)", u.Scheme)
 	}
@@ -145,16 +220,39 @@ func runDBCommand(ctx context.Context, baseURL, dbName string, create bool) erro
 	cmd := exec.CommandContext(ctx, binPath, args...)
 	if u.User != nil {
 		if pass, ok := u.User.Password(); ok {
-			cmd.Env = append(os.Environ(), envKey+"="+pass)
+			extraEnv[envKey] = pass
 		}
+	}
+	if len(extraEnv) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), extraEnv)
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
+		if create && (scheme == "postgres" || scheme == "postgresql") && strings.Contains(strings.ToLower(msg), "already exists") {
+			return nil
+		}
 		if msg != "" {
 			return fmt.Errorf("isolate: %s %s failed: %w: %s", bin, dbName, err, msg)
 		}
 		return fmt.Errorf("isolate: %s %s failed: %w", bin, dbName, err)
 	}
 	return nil
+}
+
+func mergeEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, replace := overrides[k]; replace {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
 }
