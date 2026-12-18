@@ -234,17 +234,21 @@ func TestInstallWorktrunk(t *testing.T) {
 	})
 
 	t.Run("refuses dotted hooks.pre-start conflict", func(t *testing.T) {
-		dir := t.TempDir()
-		cfg := filepath.Join(dir, ".config", "wt.toml")
-		if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		orig := "hooks.pre-start = \"echo custom\"\n"
-		if err := os.WriteFile(cfg, []byte(orig), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Install(dir, "worktrunk"); err == nil {
-			t.Fatal("expected conflict error for dotted key, got nil")
+		for _, orig := range []string{
+			"hooks.pre-start = \"echo custom\"\n",
+			"hooks.pre-start.extra = \"treelane sync --quiet\"\n",
+		} {
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, ".config", "wt.toml")
+			if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cfg, []byte(orig), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Install(dir, "worktrunk"); err == nil {
+				t.Fatalf("expected conflict error for %q, got nil", orig)
+			}
 		}
 	})
 

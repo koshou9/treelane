@@ -334,7 +334,7 @@ func mergeWorktrunkTOML(content, target string) (string, bool, error) {
 					return "", false, fmt.Errorf("%s already defines top-level pre-start (%s); refusing to overwrite", target, val)
 				}
 				if len(keySegs) >= 2 && keySegs[0] == "hooks" && keySegs[1] == "pre-start" {
-					if hasTreelaneSyncCommand(val) {
+					if len(keySegs) == 2 && hasTreelaneSyncCommand(val) {
 						return content, false, nil
 					}
 					return "", false, fmt.Errorf("%s already defines hooks.pre-start (%s); refusing to overwrite", target, val)
