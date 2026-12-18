@@ -1274,6 +1274,7 @@ func TestSameSizeRapidRegistryUpdateDetected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat rawA: %v", err)
 	}
+	_ = os.SameFile(infoA, infoA)
 
 	srv := New(Options{Store: store})
 	routes, err := srv.Routes()

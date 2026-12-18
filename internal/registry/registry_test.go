@@ -45,6 +45,7 @@ func TestDefaultPathPrecedence(t *testing.T) {
 		t.Setenv("TREELANE_REGISTRY", "")
 		t.Setenv("XDG_STATE_HOME", "")
 		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
 		want := filepath.Join(home, ".local", "state", "treelane", "registry.json")
 		if got := DefaultPath(); got != want {
 			t.Fatalf("DefaultPath() = %q, want %q", got, want)

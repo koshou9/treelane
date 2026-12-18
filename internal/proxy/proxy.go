@@ -591,6 +591,8 @@ func statRegistry(path string) (fileState, error) {
 		}
 		return fileState{}, fmt.Errorf("proxy: stat registry %s: %w", path, err)
 	}
+	// Eagerly populate Windows file identity before any later os.Rename replaces path.
+	_ = os.SameFile(info, info)
 	return fileState{info: info}, nil
 }
 
