@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/treelane/treelane/internal/registry"
+	"github.com/koshou9/treelane/internal/registry"
 )
 
 func TestScanMissingRegistryReturnsEmptyNonNilFindings(t *testing.T) {

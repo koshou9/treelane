@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/treelane/treelane/internal/envmerge"
+	"github.com/koshou9/treelane/internal/envmerge"
 )
 
 func TestSyncDeps(t *testing.T) {

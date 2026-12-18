@@ -17,15 +17,15 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/treelane/treelane/internal/doctor"
-	"github.com/treelane/treelane/internal/envmerge"
-	"github.com/treelane/treelane/internal/hooks"
-	"github.com/treelane/treelane/internal/isolate"
-	"github.com/treelane/treelane/internal/proxy"
-	"github.com/treelane/treelane/internal/registry"
+	"github.com/koshou9/treelane/internal/doctor"
+	"github.com/koshou9/treelane/internal/envmerge"
+	"github.com/koshou9/treelane/internal/hooks"
+	"github.com/koshou9/treelane/internal/isolate"
+	"github.com/koshou9/treelane/internal/proxy"
+	"github.com/koshou9/treelane/internal/registry"
 )
 
-var version = "v0.1.0-dev"
+var version = "v0.1.0"
 
 type syncOptions struct {
 	dir       string

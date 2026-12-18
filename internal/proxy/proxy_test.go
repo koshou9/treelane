@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/treelane/treelane/internal/registry"
+	"github.com/koshou9/treelane/internal/registry"
 )
 
 func newTestStore(t *testing.T) *registry.Store {
@@ -504,7 +504,7 @@ func TestBareLocalhostIndexAndRoutesAPI(t *testing.T) {
 		t.Fatalf("len(routes) = %d, want 1", len(gotRoutes))
 	}
 	rt := gotRoutes[0]
-	if rt.Host != "feat-ui.portal.localhost" || rt.Port != lane.PortStart || rt.Target != fmt.Sprintf("http://127.0.0.1:%d", lane.PortStart) || rt.Branch != "feat/<ui>" || rt.RepoName != "portal" || rt.Stack != "node" {
+	if rt.Host != "feat-ui.portal.localhost" || rt.URL != "http://feat-ui.portal.localhost:4080" || rt.Port != lane.PortStart || rt.Target != fmt.Sprintf("http://127.0.0.1:%d", lane.PortStart) || rt.Branch != "feat/<ui>" || rt.RepoName != "portal" || rt.Stack != "node" {
 		t.Fatalf("unexpected route JSON: %+v", rt)
 	}
 

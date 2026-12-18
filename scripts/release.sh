@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION="${1:-${VERSION:-v0.1.0-dev}}"
+VERSION="${1:-${VERSION:-v0.1.0}}"
 OUT_DIR="${OUT_DIR:-dist}"
 GO_BIN="${GO:-go}"
 
@@ -64,6 +64,9 @@ for target in $TARGETS; do
 	GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
 		"$GO_BIN" build -trimpath -ldflags "$LDFLAGS" -o "${stage_dir}/${bin_name}" ./cmd/treelane
 	cp README.md LICENSE "${stage_dir}/"
+	if [ -f README.zh-CN.md ]; then
+		cp README.zh-CN.md "${stage_dir}/"
+	fi
 
 	if [ "$goos" = "windows" ]; then
 		archive="${pkg_name}.zip"

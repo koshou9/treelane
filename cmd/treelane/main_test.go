@@ -21,9 +21,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/treelane/treelane/internal/doctor"
-	"github.com/treelane/treelane/internal/proxy"
-	"github.com/treelane/treelane/internal/registry"
+	"github.com/koshou9/treelane/internal/doctor"
+	"github.com/koshou9/treelane/internal/proxy"
+	"github.com/koshou9/treelane/internal/registry"
 )
 
 func TestSyncListReleaseRoundTrip(t *testing.T) {
@@ -130,8 +130,8 @@ func TestSyncListReleaseRoundTrip(t *testing.T) {
 	if len(lanes) != 1 {
 		t.Fatalf("expected 1 lane, got %d", len(lanes))
 	}
-	if !strings.HasSuffix(lanes[0].URL, ".localhost") {
-		t.Fatalf("expected .localhost URL, got %q", lanes[0].URL)
+	if !strings.HasSuffix(lanes[0].URL, ".localhost:4080") {
+		t.Fatalf("expected .localhost:4080 URL, got %q", lanes[0].URL)
 	}
 
 	// Release with --remove-env restores original bytes exactly.
@@ -360,8 +360,8 @@ func TestSyncConcurrent20(t *testing.T) {
 	}
 	ranges := make([]portRange, 0, count)
 	for i, r := range results {
-		if !strings.HasSuffix(r.Lane.URL, ".localhost") {
-			t.Errorf("lane %d URL = %q, want .localhost suffix", i, r.Lane.URL)
+		if !strings.HasSuffix(r.Lane.URL, ".localhost:4080") {
+			t.Errorf("lane %d URL = %q, want .localhost:4080 suffix", i, r.Lane.URL)
 		}
 		ranges = append(ranges, portRange{start: r.Lane.PortStart, end: r.Lane.PortEnd})
 		data, err := os.ReadFile(filepath.Join(dirs[i], ".env.local"))
@@ -515,7 +515,7 @@ func TestVersionHelpAndErrors(t *testing.T) {
 	if code := run([]string{"version"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("version exit=%d stderr=%q", code, stderr.String())
 	}
-	if strings.TrimSpace(stdout.String()) != "treelane v0.1.0-dev" {
+	if strings.TrimSpace(stdout.String()) != "treelane v0.1.0" {
 		t.Fatalf("unexpected version: %q", stdout.String())
 	}
 
@@ -917,6 +917,9 @@ func TestProxyEndToEnd(t *testing.T) {
 	parsedLaneURL, err := url.Parse(synced.Lane.URL)
 	if err != nil {
 		t.Fatalf("invalid lane URL %q: %v", synced.Lane.URL, err)
+	}
+	if !strings.HasSuffix(synced.Lane.URL, ".localhost:4080") {
+		t.Fatalf("expected .localhost:4080 lane URL, got %q", synced.Lane.URL)
 	}
 	laneHost := parsedLaneURL.Hostname()
 	if !strings.HasSuffix(laneHost, ".localhost") {

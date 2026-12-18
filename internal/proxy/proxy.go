@@ -23,7 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/treelane/treelane/internal/registry"
+	"github.com/koshou9/treelane/internal/registry"
 )
 
 // DefaultAddr is the default TCP listen address for the treelane reverse proxy.

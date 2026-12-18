@@ -9,7 +9,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/treelane/treelane/internal/envmerge"
+	"github.com/koshou9/treelane/internal/envmerge"
 )
 
 var validDBName = regexp.MustCompile(`^[a-z0-9_]{1,63}$`)

@@ -1,137 +1,183 @@
-# treelane
+<div align="center">
+  <h1>treelane</h1>
+  <p><strong>One lane per worktree. Zero collisions — Ports, .localhost Proxy, SQLite/DB Isolation, AI Hooks &amp; Cleanup</strong></p>
+  <p><strong>English (Current)</strong> | <a href="./README.zh-CN.md">简体中文</a></p>
+  <p>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb?style=flat" alt="License: MIT" /></a>
+    <img src="https://img.shields.io/badge/Go-%3E%3D%201.27-16a34a?style=flat" alt="Go &gt;= 1.27" />
+    <img src="https://img.shields.io/badge/Deps-0%20(stdlib)-0f766e?style=flat" alt="Zero Dependencies (stdlib)" />
+    <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-1e293b?style=flat" alt="Platform: macOS | Linux | Windows" />
+  </p>
+  <p><img src="./assets/poster.png" alt="treelane hero poster" width="100%" /></p>
+</div>
 
-One lane per worktree. Zero collisions.
+## Quick Demo
 
-`treelane` is a zero-dependency Go CLI that assigns each Git worktree its own isolated port range, `.localhost` URL, database name, and Chrome debug port—then safely merges those variables into `.env.local` without disturbing your secrets.
+<p align="center"><img src="./assets/demo.gif" alt="treelane 10-second demo" width="100%" /></p>
 
-- **Pure Go standard library** — no external dependencies, no CGO.
-- **Collision-free allocation** — reserves non-overlapping port ranges (`4100–5999`, default width `10`), skips ports currently bound on `127.0.0.1`, and coordinates concurrent runs with cross-process file locking.
-- **RFC 6761 `.localhost` hostnames & local reverse proxy** — generates `http://<branch>.<repo>.localhost` (never `.local`) and serves a built-in HTTP/SSE/WebSocket reverse proxy with live registry reload.
-- **Non-destructive `.env` merging** — updates only the managed marker block, preserving comments, blank lines, line endings, file permissions (`0600` for new files), and secrets outside the block via atomic temp-file replacement.
-- **Worktree isolation & diagnostics** — clones/copies/symlinks `node_modules` and `.venv`, atomically copies SQLite DBs (`-wal`/`-shm`), rewrites `TREELANE_DATABASE_URL`, runs `doctor` cleanup, and installs lifecycle hooks for Claude Code, Cursor, and Worktrunk.
+Reproduce this flow locally with [`./scripts/demo.sh`](./scripts/demo.sh).
 
-## Install from source
+## Why treelane?
 
-Requires Go (matching `go.mod`).
+- **Git worktrees isolate files — not runtime state.** Parallel branches and AI coding subagents still collide on `:3000`, shared SQLite/Postgres databases, `node_modules`, Chrome debug ports, and stale `.git/index.lock` files.
+- **Hook-first infrastructure, not another orchestrator UI.** Keep using Claude Code, Cursor, Worktrunk, or plain `git worktree` — `treelane` plugs in as a single zero-dependency Go binary that allocates lanes deterministically in the background.
+- **Three safety invariants built in:**
+  1. Never clobbers `.env.local` — updates only the managed marker block atomically, preserving secrets, comments, blank lines, line endings, and file permissions (`0600` on create).
+  2. Never blind-kills processes by port — `doctor --kill-orphans` only signals explicitly recorded PIDs belonging to deleted worktrees.
+  3. Cleans up subagent orphans — detects deleted worktrees, dead PIDs, leftover Chrome profile dirs, and stale `.git/index.lock` files without touching fresh locks.
+
+## Install
+
+### Pre-built binary (GitHub Releases)
+
+Download the archive for `darwin_arm64`, `darwin_amd64`, `linux_amd64`, `linux_arm64`, or `windows_amd64` (plus `checksums.txt`) from [Releases](https://github.com/koshou9/treelane/releases/latest).
+
+### Go install
 
 ```sh
-git clone https://github.com/treelane/treelane.git
+go install github.com/koshou9/treelane/cmd/treelane@v0.1.0
+```
+
+### Build from source
+
+Requires Go `>= 1.27` (matching [`go.mod`](./go.mod)).
+
+```sh
+git clone https://github.com/koshou9/treelane.git
 cd treelane
 make build
 # binary written to bin/treelane
 ```
 
-Or install directly into your Go bin directory:
+## 30-Second Quickstart
 
 ```sh
-go install ./cmd/treelane
+# 1. Allocate a lane inside any worktree (isolates deps & SQLite, merges .env.local)
+treelane sync
+
+# 2. See all active lanes and their assigned ports, URLs, and DB names
+treelane ls
+
+# 3. Start the local .localhost reverse proxy on http://127.0.0.1:4080
+treelane proxy
 ```
+
+Each lane receives a unified RFC 6761 URL pointing straight at the proxy:
+
+```text
+http://<branch>.<repo>.localhost:4080
+```
+
+- Start your dev server on `$PORT` (for example `PORT=4100`), then open `TREELANE_URL` (for example `http://feat-auth.my-app.localhost:4080`).
+- Visit `http://127.0.0.1:4080/` for the live lane directory (HTML, text, or JSON via `Accept`), or `http://127.0.0.1:4080/_treelane/routes` for the JSON route table.
+- Override the proxy port with `TREELANE_PROXY_PORT` (setting `TREELANE_PROXY_PORT=80` omits `:80` from generated `TREELANE_URL` values) and `treelane proxy --addr 127.0.0.1:<port>`.
+- Port ranges default to `4100–5999` (width `10`), skipping both registered lanes and ports currently bound on `127.0.0.1`, coordinated with cross-process file locks.
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| `treelane sync` | Detect stack, allocate or refresh the lane, isolate deps/SQLite for linked worktrees, and merge managed vars into `.env.local`. |
-| `treelane ls` | List active lanes sorted by port range and worktree path. |
-| `treelane release` | Remove a worktree's lane from the registry (optionally stripping its managed env block or dropping its DB). |
-| `treelane proxy` | Run the local HTTP reverse proxy routing `http://<branch>.<repo>.localhost` to each active lane's assigned port. |
-| `treelane lock` | Run a command under a named cross-process advisory lock. |
-| `treelane doctor` | Scan (and optionally `--fix`) stale lanes, dead/orphan recorded PIDs, and stale `.git/index.lock` files. |
+| `treelane sync` | Detect stack, allocate or refresh a lane, isolate `node_modules`/`.venv` and SQLite DBs for linked worktrees, and merge managed vars into `.env.local`. |
+| `treelane ls` | List active lanes sorted by port range and worktree path (`--json` always outputs an array). |
+| `treelane release` | Remove a worktree's lane from the registry, optionally stripping the managed env block or dropping its DB. |
+| `treelane proxy` | Run the local HTTP reverse proxy (WebSocket/SSE-friendly, live reload) routing `*.localhost` to active lanes. |
+| `treelane lock` | Run a command while holding a named cross-process advisory lock. |
+| `treelane doctor` | Scan (and optionally `--fix`) deleted worktrees, dead/orphan recorded PIDs, Chrome dirs, and stale `.git/index.lock` files. |
 | `treelane hook` | Render or `--install` worktree lifecycle hooks for `claude`, `cursor`, `worktrunk`, or `generic`. |
-| `treelane claude-hook` | Claude Code `WorktreeCreate` / `WorktreeRemove` command hook entrypoint. |
-| `treelane version` | Print the CLI version (`treelane v0.1.0-dev`). |
+| `treelane claude-hook` | Claude Code `WorktreeCreate` / `WorktreeRemove` command hook entrypoint (canonical path only on `stdout`). |
+| `treelane version` | Print CLI version (`treelane v0.1.0`). |
 
-### Usage examples
+### Common examples & flags
 
 ```sh
-# Allocate a lane, isolate deps/SQLite, and update .env.local in the current worktree
-treelane sync
-
-# Customize path, branch, dependency mode, DB provisioning, or output format
+# Sync a linked worktree with explicit branch, dep mode, or DB provisioning
 treelane sync --path ../feat-auth --branch feat/auth --deps auto --create-db
 treelane sync --no-env --no-sqlite --json
 treelane sync --quiet
 
-# List registered lanes (human table or JSON array)
+# List active lanes
 treelane ls
 treelane ls --json
 
-# Release a lane, remove the managed env block, and optionally drop its DB
+# Release a lane, restore .env.local, and optionally drop the lane database
 treelane release --path ../feat-auth --remove-env --drop-db
 
-# Start the local .localhost reverse proxy (default 127.0.0.1:4080)
-treelane proxy
-treelane proxy --addr 127.0.0.1:4080 --quiet
-
-# Visit a synced lane in your browser (http://feat-auth.my-app.localhost:4080) or test with curl
-curl -H "Host: feat-auth.my-app.localhost" http://127.0.0.1:4080/
-curl http://127.0.0.1:4080/_treelane/routes
-
-# Serialize a shared operation across concurrent worktrees
+# Serialize shared commands (migrations, staging deploys) across worktrees
 treelane lock staging-deploy --timeout 30s -- ./scripts/deploy.sh
 
-# Scan and fix stale lanes, dead/orphan PIDs, and stale .git/index.lock files
+# Run the reverse proxy on the default or custom address
+treelane proxy --addr 127.0.0.1:4080
+
+# Inspect and clean up deleted worktrees, orphan PIDs, and stale git locks
 treelane doctor
 treelane doctor --fix --stale-age 5m --kill-orphans
-
-# Print or install lifecycle hooks
-treelane hook claude --install --path .
-treelane hook cursor --install --path .
-treelane hook worktrunk --install --path .
-treelane hook generic
 ```
 
-Common flags:
+Flag reference:
 
-- `--registry <path>` — override registry file location (otherwise `TREELANE_REGISTRY`, `$XDG_STATE_HOME/treelane/registry.json`, or `~/.local/state/treelane/registry.json`).
+- `--registry <path>` — override registry path (otherwise `TREELANE_REGISTRY`, `$XDG_STATE_HOME/treelane/registry.json`, or `~/.local/state/treelane/registry.json`).
 - `sync`: `--path`, `--branch`, `--env-file`, `--port-width`, `--deps (auto|clone|symlink|copy|skip)`, `--no-sqlite`, `--create-db`, `--no-env`, `--json`, `--quiet`, `--registry`.
 - `ls`: `--json`, `--registry`.
 - `release`: `--path`, `--env-file`, `--remove-env`, `--drop-db`, `--registry`.
-- `proxy`: `--addr` (default `127.0.0.1:4080`), `--registry`, `--quiet`.
+- `proxy`: `--addr` (default `127.0.0.1:4080`), `--quiet`, `--registry`.
 - `lock`: `<resource> [--timeout 30s] [--registry <path>] -- <cmd> [args...]`.
-- `doctor`: `--fix`, `--kill-orphans`, `--stale-age`, `--path`, `--json`, `--registry`.
+- `doctor`: `--fix`, `--kill-orphans`, `--stale-age` (default `5m`), `--path`, `--json`, `--registry`.
 - `hook`: `<claude|cursor|worktrunk|generic> [--install] [--path <dir>]`.
 - `claude-hook`: `<create|remove> [--env-file .env.local] [--deps auto] [--no-sqlite] [--registry <path>]`.
 
-### Managed environment variables
+## Host Hook Integrations
 
-`treelane sync` writes these keys inside the `# >>> treelane managed ... >>>` / `# <<< treelane managed <<<` block:
-
-- `PORT`
-- `TREELANE_PORT_END`
-- `TREELANE_URL`
-- `TREELANE_DB_NAME`
-- `TREELANE_CHROME_PORT`
-- `TREELANE_CHROME_USER_DATA_DIR`
-- `TREELANE_BRANCH`
-- `TREELANE_STACK`
-- `COMPOSE_PROJECT_NAME` (only when a Compose file is detected)
-- `TREELANE_DATABASE_URL` (only when a `postgres://`, `postgresql://`, or `mysql://` `DATABASE_URL` is found outside the managed block)
-
-## Development
+Print a recipe without modifying files, or pass `--install` to merge atomically while preserving existing settings:
 
 ```sh
-make build
-make test
-make test-race
-make vet
-make fmt
+treelane hook claude --install --path .      # merges .claude/settings.json (WorktreeCreate / WorktreeRemove)
+treelane hook cursor --install --path .      # merges .cursor/worktrees.json (setup-worktree)
+treelane hook worktrunk --install --path .   # merges .config/wt.toml ([hooks] pre-start; refuses conflicts)
+treelane hook generic                        # prints command template for custom scripts
 ```
 
-## Cross-platform release
+`treelane claude-hook create` routes all git and sync diagnostics to `stderr` and prints strictly the canonical symlink-free absolute worktree path on `stdout`, matching Claude Code's `WorktreeCreate` hook contract.
 
-Verify cross-compilation across all targets (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`) and Windows `go vet`:
+## Managed `.env.local` Block
+
+`treelane sync` leaves everything outside its markers byte-exact:
+
+```env
+STRIPE_SECRET_KEY=sk_test_your_existing_secret
+DATABASE_URL=postgres://user:pass@127.0.0.1:5432/app?sslmode=disable
+
+# >>> treelane managed (auto-generated, do not edit) >>>
+PORT=4100
+TREELANE_PORT_END=4109
+TREELANE_URL=http://feat-auth.my-app.localhost:4080
+TREELANE_DB_NAME=my_app_feat_auth
+TREELANE_CHROME_PORT=4109
+TREELANE_CHROME_USER_DATA_DIR=/home/you/.local/state/treelane/chrome/my-app-feat-auth
+TREELANE_BRANCH=feat/auth
+TREELANE_STACK=node
+COMPOSE_PROJECT_NAME=my-app-feat-auth
+TREELANE_DATABASE_URL=postgres://user:pass@127.0.0.1:5432/my_app_feat_auth?sslmode=disable
+# <<< treelane managed <<<
+```
+
+- `COMPOSE_PROJECT_NAME` is written only when a Compose file is detected.
+- `TREELANE_DATABASE_URL` is written only when a `postgres://`, `postgresql://`, or `mysql://` `DATABASE_URL` is present outside the managed block (linked worktrees inherit the main repo's base `.env.local` if they lack their own).
+- Database commands (`--create-db`, `--drop-db`) validate identifiers (`^[a-z0-9_]{1,63}$`), invoke `createdb`/`dropdb`/`mysql` directly without a shell, and pass credentials via `PGPASSWORD`/`MYSQL_PWD` environment variables rather than CLI flags.
+
+## Development & Release
 
 ```sh
-make cross-check
+make build           # build bin/treelane
+make test            # run unit and integration tests
+make test-race       # run tests with race detector
+make vet             # run go vet
+make fmt             # format Go files
+make cross-check     # verify builds for all 5 OS/arch targets + Windows vet
+VERSION=v0.1.0 make release   # build release archives + checksums.txt in dist/
 ```
 
-Build compressed release archives and `dist/checksums.txt`:
-
-```sh
-VERSION=v0.1.0 make release
-```
+GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) run formatting, vet, race tests, and cross-platform builds on `main`/PRs, and publish archives + `checksums.txt` via `gh release create` on `v*` tags.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](./LICENSE).

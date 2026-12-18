@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/treelane/treelane/internal/registry"
+	"github.com/koshou9/treelane/internal/registry"
 )
 
 const defaultLockStaleAge = 5 * time.Minute

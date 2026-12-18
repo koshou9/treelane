@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,6 +27,9 @@ const (
 	DefaultPortEnd = 5999
 	// DefaultPortWidth is the default number of contiguous ports reserved per lane.
 	DefaultPortWidth = 10
+	// DefaultProxyPort is the default reverse-proxy port embedded in generated lane URLs.
+	// Override with TREELANE_PROXY_PORT (port 80 omits the explicit port suffix).
+	DefaultProxyPort = 4080
 
 	defaultLockTimeout = 30 * time.Second
 	lockPollInterval   = 15 * time.Millisecond
@@ -226,10 +230,15 @@ func (s *Store) Allocate(req AllocateRequest) (Lane, error) {
 		}
 	}
 
+	proxyPort, err := resolveProxyPort()
+	if err != nil {
+		return Lane{}, err
+	}
+
 	branch := strings.TrimSpace(req.Branch)
 	branchSlug := Slugify(branch)
 	repoSlug := Slugify(repoName)
-	url := fmt.Sprintf("http://%s.%s.localhost", branchSlug, repoSlug)
+	url := formatLaneURL(branchSlug, repoSlug, proxyPort)
 	dbName := fmt.Sprintf("%s_%s", DBSlugify(repoName), DBSlugify(branch))
 
 	var allocated Lane
@@ -590,6 +599,26 @@ func rangePortsAvailable(start, end int) bool {
 		_ = ln.Close()
 	}
 	return true
+}
+
+func resolveProxyPort() (int, error) {
+	raw := strings.TrimSpace(os.Getenv("TREELANE_PROXY_PORT"))
+	if raw == "" {
+		return DefaultProxyPort, nil
+	}
+	p, err := strconv.Atoi(raw)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, fmt.Errorf("registry: invalid TREELANE_PROXY_PORT %q (expected 1-65535)", raw)
+	}
+	return p, nil
+}
+
+func formatLaneURL(branchSlug, repoSlug string, proxyPort int) string {
+	host := fmt.Sprintf("%s.%s.localhost", branchSlug, repoSlug)
+	if proxyPort == 80 {
+		return "http://" + host
+	}
+	return fmt.Sprintf("http://%s:%d", host, proxyPort)
 }
 
 func resolveChromeOffset(offset, width int) (int, error) {

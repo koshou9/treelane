@@ -151,10 +151,10 @@ func TestAllocateConcurrent20(t *testing.T) {
 		if lane.ChromePort != lane.PortEnd {
 			t.Fatalf("lane %d chrome port = %d, want %d", i, lane.ChromePort, lane.PortEnd)
 		}
-		if !strings.HasPrefix(lane.URL, "http://") || !strings.HasSuffix(lane.URL, ".localhost") {
-			t.Fatalf("lane %d URL %q must be http://*.localhost", i, lane.URL)
+		if !strings.HasPrefix(lane.URL, "http://") || !strings.HasSuffix(lane.URL, ".localhost:4080") {
+			t.Fatalf("lane %d URL %q must be http://*.localhost:4080", i, lane.URL)
 		}
-		if strings.HasSuffix(lane.URL, ".local") {
+		if strings.Contains(lane.URL, ".local:") || strings.HasSuffix(lane.URL, ".local") {
 			t.Fatalf("lane %d URL %q must never use .local", i, lane.URL)
 		}
 		if !strings.HasPrefix(lane.DBName, "my_app_feat_task_") {
@@ -223,8 +223,8 @@ func TestAllocateIdempotentPreservesPorts(t *testing.T) {
 	if second.Stack != "go" {
 		t.Fatalf("stack = %q, want %q", second.Stack, "go")
 	}
-	if second.URL != "http://feat-renamed.demo.localhost" {
-		t.Fatalf("url = %q, want http://feat-renamed.demo.localhost", second.URL)
+	if second.URL != "http://feat-renamed.demo.localhost:4080" {
+		t.Fatalf("url = %q, want http://feat-renamed.demo.localhost:4080", second.URL)
 	}
 	if second.DBName != "demo_feat_renamed" {
 		t.Fatalf("db_name = %q, want demo_feat_renamed", second.DBName)
@@ -582,5 +582,33 @@ func TestStateDirAndUpdatePIDs(t *testing.T) {
 	}
 	if got.PIDs == nil || len(got.PIDs) != 0 {
 		t.Fatalf("PIDs after clear = %#v, want empty non-nil slice", got.PIDs)
+	}
+}
+
+func TestAllocateProxyPortEnvOverride(t *testing.T) {
+	store := Open(filepath.Join(t.TempDir(), "registry.json"))
+	wt := t.TempDir()
+
+	t.Setenv("TREELANE_PROXY_PORT", "80")
+	lane80, err := store.Allocate(AllocateRequest{WorktreePath: wt, RepoName: "app", Branch: "feat/p80"})
+	if err != nil {
+		t.Fatalf("Allocate with port 80 failed: %v", err)
+	}
+	if lane80.URL != "http://feat-p80.app.localhost" {
+		t.Fatalf("URL with port 80 = %q, want http://feat-p80.app.localhost", lane80.URL)
+	}
+
+	t.Setenv("TREELANE_PROXY_PORT", "9090")
+	lane9090, err := store.Allocate(AllocateRequest{WorktreePath: wt, RepoName: "app", Branch: "feat/p9090"})
+	if err != nil {
+		t.Fatalf("Allocate with port 9090 failed: %v", err)
+	}
+	if lane9090.URL != "http://feat-p9090.app.localhost:9090" {
+		t.Fatalf("URL with port 9090 = %q, want http://feat-p9090.app.localhost:9090", lane9090.URL)
+	}
+
+	t.Setenv("TREELANE_PROXY_PORT", "not-a-port")
+	if _, err := store.Allocate(AllocateRequest{WorktreePath: wt, RepoName: "app", Branch: "feat/bad"}); err == nil {
+		t.Fatalf("expected error for invalid TREELANE_PROXY_PORT")
 	}
 }
