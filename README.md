@@ -26,7 +26,34 @@ Reproduce this flow locally with [`./scripts/demo.sh`](./scripts/demo.sh).
   2. Never blind-kills processes by port — `doctor --kill-orphans` only signals explicitly recorded PIDs belonging to deleted worktrees.
   3. Cleans up subagent orphans — detects deleted worktrees, dead PIDs, leftover Chrome profile dirs, and stale `.git/index.lock` files without touching fresh locks.
 
+### Scope & Boundaries
+
+`treelane` is intentionally minimal plumbing — it complements tools like [Worktrunk](https://github.com/max-sixty/worktrunk) instead of competing with full-featured managers or desktop apps (such as `git-treeline`):
+
+- **Doesn't replace your workflow:** keep using Claude Code, Cursor, Worktrunk, or plain `git worktree` — plug `treelane` in only where you need runtime isolation.
+- **No bloated UI:** no desktop app, Electron shell, or mandatory dashboard; everything runs headlessly via hooks and a small CLI (with an optional read-only route index served by `treelane proxy`).
+- **Single zero-dependency binary:** pure Go stdlib, no CGO, no Node/Python/Docker runtime required.
+- **Cross-platform:** runs natively on macOS, Linux, and Windows (`darwin_arm64`, `darwin_amd64`, `linux_amd64`, `linux_arm64`, `windows_amd64`).
+- **Never breaks existing env files:** updates only the managed marker block atomically and leaves secrets, comments, blank lines, line endings, and file mode untouched outside it.
+- **Never blind-kills processes by port:** `doctor --kill-orphans` only signals explicitly recorded PIDs belonging to deleted worktrees.
+
 ## Install
+
+### One-line install (macOS / Linux)
+
+Downloads the latest release archive for your OS/arch, verifies `checksums.txt`, and installs to `/usr/local/bin` (falling back to `~/.local/bin` if not writable):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/koshou9/treelane/main/install.sh | sh
+```
+
+Override version or destination with `TREELANE_VERSION=v0.1.1` and `TREELANE_INSTALL_DIR=~/.local/bin`.
+
+### Homebrew (macOS / Linux)
+
+```sh
+brew install koshou9/tap/treelane
+```
 
 ### Pre-built binary (GitHub Releases)
 
