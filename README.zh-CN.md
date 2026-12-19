@@ -26,7 +26,34 @@
   2. 绝不按端口盲杀进程 —— `doctor --kill-orphans` 只会向“已删除工作区且明确记录在册”的 PID 发送优雅终止信号。
   3. 自动清理子代理遗留物 —— 识别已删除工作区、失效 PID、残留 Chrome 配置目录和过期 `.git/index.lock`，绝不误删新鲜锁文件。
 
+### 定位与边界
+
+`treelane` 刻意保持克制，只做后台隔离这一层基础设施——它是 [Worktrunk](https://github.com/max-sixty/worktrunk) 这类工作树管理工具的搭档，而不是另一个重型全栈管理器或桌面端（如 `git-treeline`）：
+
+- **不取代你的工作流：** 继续用你熟悉的 Claude Code、Cursor、Worktrunk 或原生 `git worktree`，按需通过钩子接入。
+- **不带臃肿界面：** 没有桌面端、Electron 或强制常驻的控制台界面，平时靠命令行和钩子静默运行（仅 `treelane proxy` 提供轻量的只读路由页）。
+- **零依赖单文件：** 纯 Go 标准库构建，无 CGO，不需要预先安装 Node、Python 或 Docker 运行时。
+- **跨 macOS / Linux / Windows：** 原生支持五大平台（`darwin_arm64`、`darwin_amd64`、`linux_amd64`、`linux_arm64`、`windows_amd64`）。
+- **不破坏现有环境文件：** 只原子更新受管标记块内部，块外的密钥、注释、空行、换行符与权限原封不动。
+- **不按端口盲杀进程：** `doctor --kill-orphans` 只会终止明确记录在册且所属工作区已删除的进程 PID。
+
 ## 安装
+
+### 一行脚本安装（macOS / Linux）
+
+自动下载对应平台的最新预编译包、校验 `checksums.txt`，并安装到 `/usr/local/bin`（无写权限时自动退回 `~/.local/bin`）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/koshou9/treelane/main/install.sh | sh
+```
+
+可用环境变量 `TREELANE_VERSION=v0.1.1` 指定版本，`TREELANE_INSTALL_DIR=~/.local/bin` 指定安装目录。
+
+### Homebrew（macOS / Linux）
+
+```sh
+brew install koshou9/tap/treelane
+```
 
 ### 预编译二进制（GitHub Releases）
 

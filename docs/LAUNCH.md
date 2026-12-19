@@ -1,4 +1,4 @@
-# treelane v0.1.0 Launch Kit
+# treelane v0.1.1 Launch Kit
 
 Cold-start launch drafts, first-48-hour triage playbook, and 30/90-day validation scorecard for `https://github.com/koshou9/treelane`.
 
@@ -39,7 +39,9 @@ What it does:
   configs idempotently; `claude-hook create` strictly emits only the canonical
   worktree path on stdout so it satisfies Claude Code's `WorktreeCreate` contract.
 
-Install: `go install github.com/koshou9/treelane/cmd/treelane@v0.1.0`
+Install: `brew install koshou9/tap/treelane`
+or `curl -fsSL https://raw.githubusercontent.com/koshou9/treelane/main/install.sh | sh`
+or `go install github.com/koshou9/treelane/cmd/treelane@v0.1.1`
 or grab a pre-built binary from Releases (MIT, macOS/Linux/Windows).
 
 I'm most curious which stack edge cases break first in real repos (monorepos,
@@ -167,7 +169,7 @@ MIT licensed, single binary (macOS/Linux/Windows). Feedback from anyone running
 - **Response cadence**: acknowledge every issue/comment within 4 hours during waking hours; reproduce bugs inside a clean temp repo before proposing a fix.
 - **Label taxonomy**: `bug`, `platform:windows`, `platform:linux`, `hook:claude`, `hook:cursor`, `hook:worktrunk`, `isolation`, `proxy`, `docs`, `good-first-issue`, `out-of-scope`.
 - **Priority filter**:
-  - **P0 (fix same day, cut `v0.1.1`)**: data loss (`.env.local` corruption, overwriting existing DB/deps), unsafe deletion/kill, broken `claude-hook create` stdout contract, or Windows/Linux install failures.
+  - **P0 (fix same day, cut a patch release)**: data loss (`.env.local` corruption, overwriting existing DB/deps), unsafe deletion/kill, broken `claude-hook create` stdout contract, or Windows/Linux install failures.
   - **P1 (fix within 72h)**: stack detection gaps, Compose/monorepo edge cases, reverse-proxy header/WebSocket quirks, `TREELANE_PROXY_PORT` mismatch edge cases.
   - **P2 (defer / discuss)**: feature requests expanding scope into UI/TUI dashboards, agent orchestration, or external dependencies.
 - **Non-negotiable guardrails during triage**: keep `go.mod` dependency-free, never add blind port-based process killing, and require regression tests for every bug fix.
